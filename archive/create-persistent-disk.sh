@@ -18,7 +18,7 @@ set -euo pipefail
 # Example:
 #   ./pve-run.sh create-persistent-disk.sh cp-data 10
 #
-# After running, add this to infra/infra.auto.tfvars:
+# After running, add this to config/terraform.tfvars:
 #   persist_disk_volume_id = "<storage>:<volume-name>"
 # ---------------------------------------------------------------------------
 

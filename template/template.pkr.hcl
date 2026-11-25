@@ -100,12 +100,12 @@ build {
   ]
 
   provisioner "file" {
-    source = "config/build.sh"
+    source = "scripts/build.sh"
     destination = "/tmp/build.sh"
   }
 
   provisioner "file" {
-    source = "config/node-bootstrap.sh"
+    source = "scripts/node-bootstrap.sh"
     destination = "/tmp/node-bootstrap.sh"
   }
 
@@ -113,7 +113,7 @@ build {
     environment_vars = [
       "K8S_VERSION=${var.k8s_version}",
       "CNI_VERSION=${var.cni_version}",
-      "KUBEADM_CONFIG_B64=${base64encode(templatefile("config/kubeadm-config.yaml", { K8S_VERSION = var.k8s_version }))}",
+      "KUBEADM_CONFIG_B64=${base64encode(templatefile("${path.root}/../config/kubeadm-config.yaml", { K8S_VERSION = var.k8s_version }))}",
     ]
     inline = [
       "echo \"$KUBEADM_CONFIG_B64\" | base64 -d > /root/kubeadm-config.yaml",
