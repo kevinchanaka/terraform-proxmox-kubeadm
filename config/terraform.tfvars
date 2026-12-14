@@ -1,6 +1,9 @@
 # memory is in MiB, disk sizes are in GiB
 proxmox_endpoint = "https://pve.lab.kevinf.xyz/"
 
+# TTL for the kubeadm init bootstrap token: <N>m or <N>h; 0 = never expires
+bootstrap_token_ttl = "0"
+
 control_plane_template_id = 910
 worker_template_id        = 910
 

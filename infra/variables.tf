@@ -9,6 +9,17 @@ variable "bootstrap_token" {
   }
 }
 
+variable "bootstrap_token_ttl" {
+  type        = string
+  default     = "0"
+  description = "TTL for the kubeadm init bootstrap token: <N>m or <N>h; 0 means never expires (default). Only applied by kubeadm init — changing it on an existing cluster requires minting a new token (preferred) or replacing the primary control-plane node."
+
+  validation {
+    condition     = var.bootstrap_token_ttl == "0" || can(regex("^[0-9]+[mh]$", var.bootstrap_token_ttl))
+    error_message = "bootstrap_token_ttl must be a whole number of minutes or hours (e.g. 30m, 24h), or 0."
+  }
+}
+
 variable "proxmox_endpoint" {
   type        = string
   description = "Proxmox VE API endpoint, e.g. https://pve.example.com:8006/"

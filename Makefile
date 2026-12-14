@@ -1,4 +1,4 @@
-.PHONY: init validate fmt plan apply build
+.PHONY: init validate fmt plan apply build replace-primary
 
 # Non-secret variables live in config/. Secrets (e.g. the kubeadm bootstrap
 # token) are supplied through the environment as TF_VAR_* variables.
@@ -23,3 +23,7 @@ apply:
 
 build:
 	cd template && packer build -var-file=../config/packer.pkrvars.hcl template.pkr.hcl
+
+replace-primary:
+	terraform -chdir=infra apply -var-file=../config/terraform.tfvars \
+		-replace='module.control_plane_primary.proxmox_virtual_environment_vm.this'

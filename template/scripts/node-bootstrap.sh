@@ -10,7 +10,7 @@ KUBECONFIG_ADMIN="/etc/kubernetes/admin.conf"
 CONTROL_PLANE_TIMEOUT="${CONTROL_PLANE_TIMEOUT:-600}" # seconds
 
 # Exported so yq's strenv() can read them
-export CONTROL_PLANE_ENDPOINT BOOTSTRAP_TOKEN KUBEADM_ENDPOINT
+export CONTROL_PLANE_ENDPOINT BOOTSTRAP_TOKEN KUBEADM_ENDPOINT TOKEN_TTL
 
 log() { echo "[node-bootstrap] $1"; }
 err_exit() { echo "[node-bootstrap] ERROR: $1"; exit 1; }
@@ -52,18 +52,25 @@ fi
 
 # SMBIOS fields (set by Terraform via the Proxmox provider):
 #   product_name  = node role: primary-control | control | worker
-#   product_family = "<endpoint> <mode> <bootstrap-token>"
+#   product_family = "<endpoint> <mode> <bootstrap-token> <token-ttl>"
 #     endpoint: IP or hostname (first control-plane IP in single mode)
 #     mode:     high-availability | single
 #     token:    kubeadm bootstrap token (abcdef.0123456789abcdef)
+#     ttl:      minutes or hours, or 0 (never expires)
 ROLE=$(cat /sys/class/dmi/id/product_name 2>/dev/null)
 FAMILY=$(cat /sys/class/dmi/id/product_family 2>/dev/null)
-read -r CONTROL_PLANE_ENDPOINT CLUSTER_MODE BOOTSTRAP_TOKEN <<< "$FAMILY"
-log "SMBIOS — role: $ROLE, endpoint: $CONTROL_PLANE_ENDPOINT, mode: $CLUSTER_MODE"
+read -r CONTROL_PLANE_ENDPOINT CLUSTER_MODE BOOTSTRAP_TOKEN TOKEN_TTL <<< "$FAMILY"
+TOKEN_TTL="${TOKEN_TTL:-0}"
 
 if [[ -z "$BOOTSTRAP_TOKEN" ]]; then
   err_exit "Bootstrap token missing from SMBIOS product_family"
 fi
+
+if [[ "$TOKEN_TTL" != "0" ]] && ! [[ "$TOKEN_TTL" =~ ^[0-9]+[mh]$ ]]; then
+  err_exit "Invalid bootstrap token TTL '$TOKEN_TTL' (expected e.g. 30m, 24h or 0)"
+fi
+
+log "SMBIOS — role: $ROLE, endpoint: $CONTROL_PLANE_ENDPOINT, mode: $CLUSTER_MODE, token-ttl: $TOKEN_TTL"
 
 # Joining nodes need the endpoint to render the discovery kubeconfig.
 if [[ "$ROLE" != "primary-control" && -z "$CONTROL_PLANE_ENDPOINT" ]]; then
@@ -94,7 +101,7 @@ yq -i '
 if yq -e 'select(.kind == "InitConfiguration")' "$KUBEADM_CONFIG" >/dev/null 2>&1; then
   yq -i '
     with(select(.kind == "InitConfiguration");
-      .bootstrapTokens = [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": "0"}])
+      .bootstrapTokens = [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": strenv(TOKEN_TTL)}])
   ' "$KUBEADM_CONFIG"
 else
   {
@@ -102,7 +109,7 @@ else
     yq -n '
       {"apiVersion": "kubeadm.k8s.io/v1beta4",
        "kind": "InitConfiguration",
-       "bootstrapTokens": [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": "0"}]}
+       "bootstrapTokens": [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": strenv(TOKEN_TTL)}]}
     '
   } >> "$KUBEADM_CONFIG"
 fi

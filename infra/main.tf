@@ -2,8 +2,15 @@ locals {
   control_plane_endpoint = var.control_plane_endpoint != null ? var.control_plane_endpoint : (
     length(var.control_plane_nodes) > 0 ? split("/", var.control_plane_nodes[0].ip_address)[0] : ""
   )
-  cluster_mode   = length(var.control_plane_nodes) > 1 ? "high-availability" : "single"
-  cluster_config = "${local.control_plane_endpoint} ${local.cluster_mode} ${var.bootstrap_token}"
+  cluster_mode = length(var.control_plane_nodes) > 1 ? "high-availability" : "single"
+  # Passed to the guests via the SMBIOS product_family field, space-separated:
+  # <endpoint> <mode> <bootstrap-token> <token-ttl>
+  cluster_config = join(" ", [
+    local.control_plane_endpoint,
+    local.cluster_mode,
+    var.bootstrap_token,
+    var.bootstrap_token_ttl,
+  ])
 }
 
 check "ha_requires_endpoint" {
