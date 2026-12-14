@@ -145,7 +145,9 @@ At startup it:
    - `product_name` — `primary-control`, `control`, or `worker`
    - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token>`
 
-   The endpoint and token are substituted into `/root/kubeadm-config.yaml`.
+   `node-bootstrap` uses `yq` to render `/root/kubeadm-config.yaml` (sets
+   `controlPlaneEndpoint` and appends a runtime `InitConfiguration` document carrying
+   the `bootstrapTokens` entry) and `/root/kubeadm-discovery.conf` (endpoint and token).
 2. **Prepares persistent storage (control-plane only).** The node's second disk
    (`/dev/sdb`, owned by the data VM) is formatted only if it has no existing
    signature, mounted at `/var/lib/k8s-state`, and bind-mounted into
@@ -156,6 +158,10 @@ At startup it:
    - `primary-control` — `kubeadm init`
    - `control` — `kubeadm join --control-plane`
    - `worker` — `kubeadm join`
+
+   Joins use file-based discovery: the template ships `/root/kubeadm-discovery.conf`
+   with endpoint/token placeholders, and the script substitutes the SMBIOS values
+   before running `kubeadm join --discovery-file`.
 4. **Waits for the control plane to be reachable** (control-plane nodes only) by
    polling the API server's `/readyz` endpoint with a bounded timeout.
 5. **Installs and starts `qemu-guest-agent` last.** Terraform treats the agent as the
@@ -253,14 +259,17 @@ boot.
 ### Security tradeoffs
 
 The bootstrap token is delivered through SMBIOS and the current kubeadm config sets
-`ttl: "0"` (no expiry); joins also use `--discovery-token-unsafe-skip-ca-verification`.
-SMBIOS is readable by any local user inside the guest and visible in the Proxmox VM
-config, so this is a homelab convenience rather than a production credential model.
-Improvements to consider:
+`ttl: "0"` (no expiry). Joins use file-based discovery via
+`/root/kubeadm-discovery.conf`, which is baked with placeholders and rendered with the
+endpoint and token at first boot; it uses `insecure-skip-tls-verify: true`, equivalent
+to no CA pinning. SMBIOS is readable by any local user inside the guest and visible in
+the Proxmox VM config, so this is a homelab convenience rather than a production
+credential model. Improvements to consider:
 
 - Use a short token TTL and mint join tokens on demand with `kubeadm token create`
-- Pin the cluster CA with `--discovery-token-ca-cert-hash`
-- Pass the token via a `JoinConfiguration` file instead of the command line
+- Replace `insecure-skip-tls-verify` with `certificate-authority-data` in the
+  discovery kubeconfig
+- Keep `/root/kubeadm-discovery.conf` mode `0600` and never log its contents
 - Longer term, use a join service or Cluster API for short-lived per-node credentials
 
 See https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/#discovering-what-cluster-ca-to-trust

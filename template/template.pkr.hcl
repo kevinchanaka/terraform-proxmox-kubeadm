@@ -70,7 +70,7 @@ source "proxmox-clone" "template" {
   cloud_init              = true
   cloud_init_storage_pool = "local-lvm"
 
-  full_clone = true
+  full_clone   = true
   task_timeout = "5m"
 
   network_adapters {
@@ -100,12 +100,12 @@ build {
   ]
 
   provisioner "file" {
-    source = "scripts/build.sh"
+    source      = "scripts/build.sh"
     destination = "/tmp/build.sh"
   }
 
   provisioner "file" {
-    source = "scripts/node-bootstrap.sh"
+    source      = "scripts/node-bootstrap.sh"
     destination = "/tmp/node-bootstrap.sh"
   }
 

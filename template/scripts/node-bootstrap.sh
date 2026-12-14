@@ -4,9 +4,13 @@ set -euo pipefail
 PERSIST_DISK="/dev/sdb"
 MOUNT_POINT="/var/lib/k8s-state"
 KUBEADM_CONFIG="/root/kubeadm-config.yaml"
+DISCOVERY_CONFIG="/root/kubeadm-discovery.conf"
 KUBEADM_MARKER="/root/node-kubeadm.done"
 KUBECONFIG_ADMIN="/etc/kubernetes/admin.conf"
 CONTROL_PLANE_TIMEOUT="${CONTROL_PLANE_TIMEOUT:-600}" # seconds
+
+# Exported so yq's strenv() can read them
+export CONTROL_PLANE_ENDPOINT BOOTSTRAP_TOKEN KUBEADM_ENDPOINT
 
 log() { echo "[node-bootstrap] $1"; }
 err_exit() { echo "[node-bootstrap] ERROR: $1"; exit 1; }
@@ -49,7 +53,7 @@ fi
 # SMBIOS fields (set by Terraform via the Proxmox provider):
 #   product_name  = node role: primary-control | control | worker
 #   product_family = "<endpoint> <mode> <bootstrap-token>"
-#     endpoint: IP or hostname (blank for single mode)
+#     endpoint: IP or hostname (first control-plane IP in single mode)
 #     mode:     high-availability | single
 #     token:    kubeadm bootstrap token (abcdef.0123456789abcdef)
 ROLE=$(cat /sys/class/dmi/id/product_name 2>/dev/null)
@@ -61,20 +65,53 @@ if [[ -z "$BOOTSTRAP_TOKEN" ]]; then
   err_exit "Bootstrap token missing from SMBIOS product_family"
 fi
 
-# Apply kubeadm config substitutions
+# Joining nodes need the endpoint to render the discovery kubeconfig.
+if [[ "$ROLE" != "primary-control" && -z "$CONTROL_PLANE_ENDPOINT" ]]; then
+  err_exit "Control plane endpoint missing from SMBIOS product_family"
+fi
+
+# Render the runtime values into kubeadm-config.yaml.
 if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
   if [[ -z "$CONTROL_PLANE_ENDPOINT" ]]; then
     err_exit "Control plane endpoint required for high-availability mode"
   fi
   log "HA mode — writing control plane endpoint to kubeadm config"
-  sed -i "s|CONTROL_PLANE_ENDPOINT|$CONTROL_PLANE_ENDPOINT|" "$KUBEADM_CONFIG"
+  KUBEADM_ENDPOINT="$CONTROL_PLANE_ENDPOINT"
 elif [[ "$CLUSTER_MODE" == "single" ]]; then
   log "Single mode — clearing controlPlaneEndpoint"
-  sed -i "s|CONTROL_PLANE_ENDPOINT||" "$KUBEADM_CONFIG"
+  KUBEADM_ENDPOINT=""
 else
   err_exit "Invalid cluster mode '$CLUSTER_MODE' (expected: high-availability or single)"
 fi
-sed -i "s|BOOTSTRAP_TOKEN|$BOOTSTRAP_TOKEN|" "$KUBEADM_CONFIG"
+
+yq -i '
+  with(select(.kind == "ClusterConfiguration");
+    .controlPlaneEndpoint = strenv(KUBEADM_ENDPOINT))
+' "$KUBEADM_CONFIG"
+
+# Add the InitConfiguration document (bootstrap token) at the end of the file,
+# or update it if it is already present.
+if yq -e 'select(.kind == "InitConfiguration")' "$KUBEADM_CONFIG" >/dev/null 2>&1; then
+  yq -i '
+    with(select(.kind == "InitConfiguration");
+      .bootstrapTokens = [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": "0"}])
+  ' "$KUBEADM_CONFIG"
+else
+  {
+    printf '\n---\n'
+    yq -n '
+      {"apiVersion": "kubeadm.k8s.io/v1beta4",
+       "kind": "InitConfiguration",
+       "bootstrapTokens": [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": "0"}]}
+    '
+  } >> "$KUBEADM_CONFIG"
+fi
+
+# File-based discovery kubeconfig. Always uses the control plane endpoint.
+yq -i '
+  .clusters[0].cluster.server = "https://" + strenv(CONTROL_PLANE_ENDPOINT) + ":6443" |
+  .users[0].user.token = strenv(BOOTSTRAP_TOKEN)
+' "$DISCOVERY_CONFIG"
 
 # Setup control plane
 if [[ "$ROLE" == "control" || "$ROLE" == "primary-control" ]]; then
@@ -145,8 +182,8 @@ if [[ "$ROLE" == "control" || "$ROLE" == "primary-control" ]]; then
     if [[ -f /etc/kubernetes/kubelet.conf ]]; then
       log "Node already joined (kubelet.conf present) — skipping join"
     else
-      log "Secondary control-plane node — joining cluster"
-      kubeadm join "$CONTROL_PLANE_ENDPOINT:6443" --token "$BOOTSTRAP_TOKEN" --control-plane --ignore-preflight-errors=all --discovery-token-unsafe-skip-ca-verification
+      log "Secondary control-plane node — joining cluster (file-based discovery)"
+      kubeadm join --discovery-file "$DISCOVERY_CONFIG" --control-plane --ignore-preflight-errors=all
     fi
   fi
 
@@ -156,8 +193,8 @@ elif [[ "$ROLE" == "worker" ]]; then
   elif [[ -f /etc/kubernetes/kubelet.conf ]]; then
     log "Node already joined (kubelet.conf present) — skipping join"
   else
-    log "Worker node — joining cluster"
-    kubeadm join "$CONTROL_PLANE_ENDPOINT:6443" --token "$BOOTSTRAP_TOKEN" --discovery-token-unsafe-skip-ca-verification
+    log "Worker node — joining cluster (file-based discovery)"
+    kubeadm join --discovery-file "$DISCOVERY_CONFIG"
   fi
 
 else

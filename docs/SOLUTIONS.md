@@ -1,0 +1,425 @@
+# Bootstrap Credential & Discovery — Solutions and Trade-offs
+
+How a Proxmox VM receives the credentials it needs to join the kubeadm cluster, and
+how it discovers the control plane. This captures the options discussed, with their
+trade-offs. More information can be found [here](https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/).
+
+---
+
+## 1. Problem and constraints
+
+The cluster bootstrap (`node-bootstrap.service`) needs a kubeadm bootstrap token (and,
+for control-plane joins, a certificate key) before the node can join. Today these are
+fixed values delivered through SMBIOS.
+
+Constraints that shape every solution:
+
+- **Proxmox has no instance-identity metadata service.** There is no equivalent of
+  AWS IMDS / GCP metadata, so cloud-style IAM roles are not available.
+- **The hypervisor is trusted.** Root on the Proxmox host can read guest memory, disks,
+  cloud-init data and VM config. No scheme hides a secret from the host.
+- **SMBIOS is guest-readable.** `/sys/class/dmi/id/*` is world-readable (mode 0444);
+  any local user in the guest can read `product_name`/`product_family`.
+- **Cloud-init data and snippets are host/API-visible** and may end up in Terraform
+  state.
+- **Terraform is not a scheduler.** It has no "run on every apply" hook, no auto-renew,
+  and any rotating value embedded in a VM resource causes churn.
+
+Realistic goals: short-lived credentials, least privilege, revocable, not exposed to
+unprivileged guest users, not in logs or git — while accepting that the Proxmox host is
+inside the trust boundary.
+
+---
+
+## 2. Current implementation
+
+- Terraform sets SMBIOS per VM:
+  - `product_name` — `primary-control` | `control` | `worker`
+  - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token>`
+- `node-bootstrap.sh` renders `/root/kubeadm-config.yaml`, prepares the persistent
+  disk on control-plane nodes, runs `kubeadm init` / `join`, waits for `/readyz`, then
+  installs and starts `qemu-guest-agent` (Terraform's readiness signal).
+- Idempotency: `/root/node-kubeadm.done` (init/join done) and
+  `/root/node-bootstrap.done` (fully done), plus rootfs-state guards.
+- `kubeadm-config.yaml` uses `ttl: "0"` for the bootstrap token.
+- Joins use file-based discovery via `/root/kubeadm-discovery.conf`, rendered at boot
+  with the endpoint and token; the file uses `insecure-skip-tls-verify: true`.
+
+Issues:
+
+- Token is world-readable inside the guest and visible in the VM config/API.
+- Token never expires (`ttl: 0`).
+- No CA pinning on join.
+- `--token` on the command line is visible in `ps` while joining.
+- HA joins are missing `--upload-certs` / `--certificate-key`.
+- Token cannot be refreshed without either a long TTL or re-running kubeadm.
+
+---
+
+## 3. Solution catalogue
+
+### A. Harden token-based discovery (incremental)
+
+Keep the current model, fix the weak parts:
+
+- Set a real TTL (e.g. `1h`–`24h`) instead of `0`.
+- Mint a token per join with `kubeadm token create --ttl … --print-join-command`.
+- Pin the CA with `--discovery-token-ca-cert-hash` instead of unsafe skip.
+- Pass the token via a `JoinConfiguration` file (`kubeadm join --config`), not `--token`.
+- Delete the token (`kubeadm token delete`) after the node joins.
+- For control-plane joins, upload certs on demand (`kubeadm init phase upload-certs`).
+
+Trade-offs:
+
+- Simplest; no new infrastructure.
+- Still requires delivering the token to the VM (SMBIOS/cloud-init/API).
+- Short TTL means the token must be minted close to the apply, so a manual/CI step or
+  a scheduler is needed.
+- HA cert key remains a manual step until automated.
+
+### B. File / HTTPS-based discovery
+
+kubeadm accepts a discovery **kubeconfig subset** via `--discovery-file <path|https-url>`:
+
+- Local file or HTTPS URL (HTTPS only for URLs; TLS verified against the **host CA
+  bundle**).
+- Supports `token`, `tokenFile`, `exec` and `auth-provider`.
+- The file is the trust anchor: it contains the cluster CA, API server and a
+  credential. Only the credential is secret; the CA and server are public.
+- Mutually exclusive with token-based discovery.
+- Control-plane joins still need `--control-plane --certificate-key`.
+
+Delivery channels:
+
+#### B1. Cloud-init snippet (cicustom)
+
+- Upload a `#cloud-config` snippet (`write_files`, mode `0600`) with the provider's
+  `proxmox_virtual_environment_file` (`content_type = "snippets"`), reference it via
+  `initialization.user_data_file_id`.
+- Cloud-init writes the discovery kubeconfig; `node-bootstrap.sh` runs
+  `kubeadm join --discovery-file …`.
+
+Trade-offs:
+
+- No extra server; Terraform manages the snippet over the API.
+- Overriding user-data means Proxmox stops auto-generating user/SSH config — the
+  snippet must include it.
+- The secret lives in a Proxmox snippet/datastore and possibly Terraform state.
+- Datastore must allow the `snippets` content type.
+
+#### B2. HTTPS URL served by a small server
+
+- Host per-node kubeconfigs on an HTTPS endpoint (nginx/Caddy on the host, LXC, NAS,
+  or a static pod); use unguessable short-lived paths; bake the serving CA into the
+  image or use a public/ACME cert.
+- Pass only the URL to the VM (small enough for SMBIOS or cloud-init).
+
+Trade-offs:
+
+- No Proxmox-side configuration.
+- URL is a bearer capability; must expire.
+- Requires a server and TLS trust distribution.
+- Natural precursor to a join service.
+
+#### B3. `tokenFile` split
+
+- The kubeconfig (CA + server + `tokenFile: /root/join-token`) is non-secret and can be
+  delivered openly; only the token file is secret.
+- Use an absolute path (`/root` is `0700`).
+- The token file can be written via the Proxmox API (see E).
+
+Trade-offs:
+
+- Best separation of public vs secret material in the file-based model.
+- Requires a second delivery channel for the token file and, if written post-boot, a
+  running guest agent and a bootstrap that waits for the file.
+
+### C. Join service (Go)
+
+A small service that owns cluster credentials and mints join material on demand.
+
+Components:
+
+- **Join service**: runs on the control plane (static pod/DaemonSet with host
+  networking) or a management host. Creates bootstrap-token Secrets (client-go or
+  `kubeadm token create`) and certificate keys (`kubeadm init phase upload-certs`) when
+  asked.
+- **Bootstrap agent**: reads role/endpoint/enrollment token, calls the service, writes a
+  `JoinConfiguration` (`0600`), runs `kubeadm join --config`, deletes it.
+- **Enrollment token**: per-node, short TTL, ideally single-use, bound to
+  hostname/role/IP. Stored hashed by the service; minted at provisioning time.
+
+Flow:
+
+```
+provisioner → mint enrollment token → deliver to VM (SMBIOS/cloud-init)
+VM → POST /v1/join {token, hostname, role} → service validates/consumes
+   ← JoinConfiguration (bootstrap token, CA hash, endpoint, cert key for CP)
+VM → kubeadm join --config → marker
+```
+
+Discovery channels for the service:
+
+| Channel | How | Trade-offs |
+|---|---|---|
+| Provisioning-time injection | Terraform passes `join_url` via SMBIOS/cloud-init | Simplest, deterministic |
+| DNS SRV / A | `_kubeadm-join._tcp.<domain>`; agent uses `net.LookupSRV` | Flexible/HA; needs DNS at boot |
+| Control-plane endpoint | Serve the service at `<control-plane-endpoint>:8443` | No extra discovery; ties to CP availability |
+| DHCP option / mDNS | Custom DHCP option or Avahi | Only with controlled DHCP; mDNS is spoofable |
+| Host metadata proxy | Proxmox-host service maps MAC/IP → VM config | Most cloud-like; most work; spoofing risk |
+
+Trade-offs:
+
+- No long-lived cluster secrets in VM config; solves HA cert-key expiry.
+- Removes the token from SMBIOS/cloud-init long-term (only a short-lived enrollment
+  token remains).
+- New service to build/operate; in-cluster service is unavailable when the cluster is
+  down (the first control plane still bootstraps the old way).
+- Token lifecycle decisions: consume on first use (strict) vs allow reuse within TTL
+  (friendlier to retries).
+
+### D. Terraform-driven approaches
+
+The Proxmox API **cannot mint Kubernetes tokens**; it can only run commands in the guest
+(`agent/exec`) or write files (`agent/file-write`). Terraform options:
+
+#### D1. `external` data source that execs `kubeadm token create` on the primary
+
+- `data "external"` with `depends_on = [module.control_plane_primary]` runs a script that
+  calls the PVE API `agent/exec` and returns the token.
+- Worker modules reference the result.
+
+Trade-offs:
+
+- Runs on every plan/refresh, not "on node creation"; fails if the primary is down.
+- Token in Terraform state.
+- Token is embedded in worker SMBIOS → rotation changes every worker's VM resource,
+  causing in-place updates or replacements.
+
+#### D2. `kubernetes_secret_v1` bootstrap-token Secret
+
+- Declarative; create the `bootstrap.kubernetes.io/token` Secret in `kube-system` with
+  `expiration`.
+
+Trade-offs:
+
+- Provider credentials don't exist during the first apply (chicken-and-egg); needs a
+  separate state/workspace after bootstrap.
+- No auto-renew; Terraform won't notice expiry.
+- Rotation still changes any VM config that references the token.
+
+#### D3. Per-node post-boot delivery via `agent/file-write` + `tokenFile`
+
+- A `terraform_data`/`null_resource` per node, `depends_on` the VM, runs a script that
+  uses `agent/file-write` (or `agent/exec` with `input-data`) to write
+  `/root/join-token`.
+- `node-bootstrap` waits for the file (or is started by Terraform after the write).
+
+Trade-offs:
+
+- Token never appears in the VM resource → no SMBIOS churn.
+- Requires `qemu-guest-agent` at first boot (install/enable in the image), which breaks
+  the current "agent-last = bootstrapped" readiness signal; Terraform may mark the VM
+  ready before the join finishes.
+- `triggers_replace` cannot reliably detect node replacement (VM IDs are stable;
+  `timestamp()` runs on every apply).
+- Imperative ordering and retries, like remote-exec.
+- Token still appears in API requests (Proxmox task/audit logs).
+
+#### D4. Mint outside Terraform (CI / runbook) and pass via `TF_VAR_`
+
+- Mint with `kubeadm token create --ttl …`, pass as `TF_VAR_bootstrap_token` or a
+  per-node variable.
+
+Trade-offs:
+
+- Simplest and most explicit; Terraform stays declarative.
+- Manual/CI coordination; token in state (sensitive).
+- Changing a global token variable updates every VM's SMBIOS; per-node tokens limit the
+  blast radius.
+
+#### D5. Custom Terraform provider/resource (`join_token`)
+
+- A resource with create/delete semantics and a TTL, backed by `kubeadm token create`.
+
+Trade-offs:
+
+- Proper lifecycle (`create`, `destroy` = delete token), no churn for unrelated VMs.
+- Significant implementation and maintenance effort.
+
+### E. Secret delivery channels
+
+| Channel | Secret readable by | Size limit | Notes |
+|---|---|---|---|
+| SMBIOS | Any guest user; host/API | Tiny | Not secret; acceptable only for short-lived, single-use tokens |
+| Cloud-init user-data | Host/API; Terraform state | Moderate | Not guest-world-readable |
+| Cloud-init snippet (cicustom) | Host/API; Terraform state | Moderate | Overrides auto-generated user-data |
+| HTTPS URL | Server/URL holders | Any | TLS uses host CA bundle; URL is a capability |
+| PVE `agent/file-write` | Host/API | ~60 KiB (POST limit) | Needs guest agent + `VM.GuestAgent.FileWrite` |
+| PVE `agent/exec` + `input-data` | Host/API | ~64 KiB (API) | Needs `VM.GuestAgent.Unrestricted`; input avoids argv |
+| `tokenFile` (local file) | Guest users with access to the path | Tiny | Keep under `/root` (0700) |
+| Vault / secret manager | Vault + consumer | Any | Bootstrap problem: the AppRole SecretID must reach the VM first |
+| Encrypted user-data (age/SOPS) + vTPM | Key holders | Any | Key sealing to a vTPM; advanced; still visible to the hypervisor |
+
+### F. Bootstrap implementation: shell vs Go
+
+Bash (current):
+
+- Pros: minimal dependencies, readable on a serial console, nothing to compile,
+  systemd oneshot gives retries/journald.
+- Cons: no types, `set -e` subtleties, `sed` templating, growing guard complexity,
+  tests require stubbing.
+
+Go agent:
+
+- Pros: typed config, embedded templates, config validation, structured/redacted logs,
+  retries/backoff, unit-testable, no secret on the command line, good fit for a join
+  service or mTLS fetching.
+- Cons: build pipeline (cross-compile, upload in Packer), harder console debugging, more
+  code; does not by itself solve trust/secret distribution.
+
+Middle ground: keep bash, split into functions with a `main` guard for bats tests, use
+`envsubst`/`yq` instead of `sed`, use `JoinConfiguration` files, add ShellCheck.
+
+### G. Managed / external systems
+
+- **Cluster API**: a management cluster (plus workload clusters) mints per-Machine
+  bootstrap tokens and certificate keys; secrets are delivered via the infra provider's
+  user-data. Adds a management cluster but solves credential lifecycle and HA rolling
+  joins.
+- **Talos + Omni**: machine config delivered over the Talos API (mTLS); nodes enroll
+  with short-lived join tokens; Omni delivers per-machine config over an authenticated
+  channel; SecureBoot/TPM-backed disk encryption. The key idea is separating the
+  enrollment token from cluster secrets.
+- **k3s**: a single cluster token (or `k3s token create --ttl` agent tokens). Simpler,
+  fewer moving parts, but still a long-lived token in config unless agent tokens are
+  used.
+
+---
+
+## 4. Comparison summary
+
+| Approach | Security | Complexity | HA join support | Terraform churn | New infra |
+|---|---|---|---|---|---|
+| Current (SMBIOS token, ttl 0, insecure skip) | Low | None | No | None | None |
+| A. Hardened token-based | Medium | Low (periodic rotation) | Partial (cert key manual) | Low | None |
+| B1. Cloud-init snippet + discovery file | Medium | Medium | Partial | Low | Snippets |
+| B2. HTTPS discovery (static server) | Medium | Medium | Partial | Low | HTTPS server + CA |
+| B3. tokenFile via agent | Medium | Medium–High | Partial | Low | Agent-at-boot |
+| C. Join service | High | High | Yes | None | Go service + agent |
+| D1. `external` data source on primary | Low–Medium | Medium | No | High | None |
+| D2. `kubernetes` provider Secret | Medium | Medium | No | High if referenced by VMs | Separate state |
+| D3. Post-boot agent delivery | Medium | High | Partial | Low | Agent-at-boot |
+| D4. CI-minted `TF_VAR` | Medium | Low | Partial | Medium (global var) | CI/runbook |
+| D5. Custom provider resource | High | High | Yes | None | Provider |
+| CAPI | High | High | Yes | None | Management cluster |
+| Talos/Omni | High | Medium–High | Yes | None | New OS/management plane |
+
+---
+
+## 5. Recommendation
+
+### 5.1 Chosen approach: a hardened long-lived token
+
+For this repo (single control plane, trusted homelab, declarative Terraform), the best
+balance is to keep the static bootstrap token and treat it as a **long-lived join
+password**, not a per-node secret. It is the only option that keeps Terraform purely
+declarative with no new infrastructure.
+
+Changes to make:
+
+1. **Pin the CA.** Replace `--discovery-token-unsafe-skip-ca-verification` with
+   `--discovery-token-ca-cert-hash sha256:<spki-hash>`. The hash is public; extract it
+   once after `kubeadm init` and store it in `config/terraform.tfvars`. The CA persists
+   on the data disk across replacements, so this is a one-time value per cluster.
+2. **Pass the token via a `JoinConfiguration` file**, not `--token`, so it is not in
+   `ps`/`/proc`. `node-bootstrap` already reads it from SMBIOS; write a `0600` config
+   and run `kubeadm join --config`.
+3. **Give the token a finite TTL**, or document `ttl: "0"` as accepted risk. A long TTL
+   (e.g. `8760h`) plus deliberate rotation — mint a new token with
+   `kubeadm token create`, update the variable, apply — bounds exposure. Existing nodes
+   are unaffected by rotation; only new joins care.
+4. **Account for where the token lands:**
+   - SMBIOS is world-readable to guest users (acceptable on a trusted homelab).
+   - `smbios.family` puts it in Terraform state; state is gitignored here, but use an
+     encrypted remote backend and restrict access for anything beyond a lab.
+   - It is still scoped: a bootstrap token authorizes TLS bootstrap (CSR creation /
+     `cluster-info` read), not arbitrary Secrets.
+5. **Optional:** deliver it through cloud-init user-data instead of SMBIOS to hide it
+   from unprivileged guest users. That requires `cicustom`/snippets and re-including
+   user/SSH config in the snippet, so it is not worth it just for this.
+
+### 5.2 Why not the alternatives (declarative analysis)
+
+- **Terraform-minted short-lived tokens** (`external` data source, `kubernetes_secret_v1`,
+  `terraform_data` + agent exec) look declarative but are not. Data sources run on every
+  plan, tokens land in state, rotating tokens embedded in VM resources churn every node,
+  and `triggers_replace` cannot distinguish "node was replaced" from "someone ran plan".
+  More moving parts, less predictability.
+- **Post-boot `agent/file-write` + `tokenFile`** decouples the secret from the VM
+  resource, but needs the guest agent before bootstrap (breaking the agent-last
+  readiness signal) and re-introduces imperative ordering with retries.
+- **Join service / CAPI / Talos** is the correct long-term answer for short-lived
+  credentials, HA joins, or multiple clusters. These preserve declarativeness better
+  than any Terraform trick — Terraform only creates VMs and the VM fetches credentials
+  at boot, so no rotating secret enters Terraform config — but they add a service or a
+  management plane to operate.
+
+### 5.3 What the static token does not solve
+
+**HA control-plane joins.** A replacement secondary still needs a fresh
+`--certificate-key`, which only an existing control plane can mint
+(`kubeadm init phase upload-certs --upload-certs`, 2h TTL). That is inherently stateful;
+the static token does not help. If HA is on the roadmap, that is the trigger to move to
+a join service (or at least a documented manual mint step) for control-plane joins,
+independent of the worker-token story.
+
+### 5.4 Decision guide
+
+| Priority | Choice |
+|---|---|
+| Simplicity, single CP, trusted homelab | **Hardened static token** (this recommendation) |
+| Short-lived tokens without new infra | Manual `kubeadm token create` per join + `TF_VAR` (declarative at apply time, one extra step) |
+| HA, multiple clusters, or secret hygiene | Join service (Go) or CAPI; Talos/Omni if managed |
+| Zero imperative steps with short-lived credentials | Only runtime-fetch (join service/CAPI/Talos) achieves this |
+
+### 5.5 Evolution path
+
+- **Now:** hardened static token.
+- **When HA arrives:** automate certificate-key upload (join service or documented mint
+  step), regardless of the worker-token approach.
+- **If secret hygiene becomes a requirement:** adopt HTTPS discovery served by a join
+  service (or CAPI/Talos), so Terraform config contains no rotating credentials.
+
+---
+
+## 6. Open issues
+
+- **HA joins**: `--upload-certs` / `--certificate-key` are not implemented; a
+  replacement control-plane node cannot currently join weeks later.
+- **Readiness**: the provider waits for qemu-guest-agent; moving the agent install
+  earlier (needed for agent-based delivery) decouples "VM ready" from "bootstrap done".
+- **Terraform state**: tokens passed as variables or created by the `kubernetes`
+  provider are stored in state; use an encrypted backend and short TTLs.
+- **Churn**: any rotating token embedded in a VM resource updates every VM that
+  references it on rotation.
+- **Image hygiene**: machine-id/SSH host keys are not cleaned in the golden image.
+
+---
+
+## 7. References
+
+- kubeadm join (token and file/HTTPS discovery):
+  https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+- kubeconfig v1 API (`tokenFile`, `auth-provider`, CA data):
+  https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/
+- Proxmox QEMU agent API (exec, file-read/file-write):
+  https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/qemu/{vmid}/agent/exec
+- Proxmox `input-data` for guest exec:
+  https://lists.proxmox.com/pipermail/pve-devel/2020-March/042156.html
+- Proxmox agent file read/write patch series:
+  https://lists.proxmox.com/pipermail/pve-devel/2018-June/032287.html
+- Proxmox granular guest-agent privileges (2025):
+  https://lore.proxmox.com/pve-devel/20250717133711.84715-4.f.ebner@proxmox.com/
+- Cluster API book: https://cluster-api.sigs.k8s.io/
+- Talos: https://www.talos.dev/ — Omni: https://omni.siderolabs.com/

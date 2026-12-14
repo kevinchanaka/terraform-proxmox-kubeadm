@@ -9,11 +9,8 @@ if [[ "$UID" -ne 0 ]]; then
 fi
 
 K8S_MINOR="${K8S_VERSION%.*}"
-
-if [[ "$UID" -ne 0 ]]; then
-  echo "Must be run as root"
-  exit 1
-fi
+ARCH="amd64"
+YQ_VERSION="v4.55.1"
 
 log "Starting node setup"
 
@@ -66,8 +63,13 @@ mkdir -p /etc/apt/keyrings/
 mkdir -p /var/lib/etcd/
 
 log "Installing CNI plugins (v${CNI_VERSION})"
-curl -fsSL "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/cni-plugins-linux-amd64-v${CNI_VERSION}.tgz" \
+curl -fsSL "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/cni-plugins-linux-${ARCH}-v${CNI_VERSION}.tgz" \
   | tar -C /opt/cni/bin -xz
+
+log "Installing yq (${YQ_VERSION})"
+curl -fsSL -o /usr/local/bin/yq \
+  "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${ARCH}"
+chmod 0755 /usr/local/bin/yq
 
 log "Installing containerd"
 apt install -y containerd
@@ -121,6 +123,30 @@ chmod 0644 /etc/systemd/system/node-bootstrap.service
 systemctl daemon-reload
 # enable only, do not start, requires data passed at runtime
 systemctl enable node-bootstrap.service
+
+# File-based kubeadm discovery. Placeholders are substituted by node-bootstrap
+# from SMBIOS at first boot, so no cluster credential is baked into the image.
+log "Writing kubeadm discovery kubeconfig"
+cat > /root/kubeadm-discovery.conf <<'EOF'
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    insecure-skip-tls-verify: true
+    server: REPLACED_AT_RUNTIME
+  name: kubernetes
+contexts:
+- context:
+    cluster: kubernetes
+    user: tls-bootstrap-token-user
+  name: tls-bootstrap-token-user@kubernetes
+current-context: tls-bootstrap-token-user@kubernetes
+users:
+- name: tls-bootstrap-token-user
+  user:
+    token: REPLACED_AT_RUNTIME
+EOF
+chmod 0600 /root/kubeadm-discovery.conf
 
 log "Enable services"
 systemctl enable multipathd

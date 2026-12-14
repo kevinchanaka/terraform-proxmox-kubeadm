@@ -1,16 +1,10 @@
 # Kubeadm cluster configuration
 # Refer here for full reference: https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/
+# controlPlaneEndpoint and InitConfiguration are managed at runtime.
 
-apiVersion: kubeadm.k8s.io/v1beta4
-kind: InitConfiguration
-bootstrapTokens:
-- token: "BOOTSTRAP_TOKEN" # Do not change, set via runtime script
-  ttl: "0"
----
 kind: ClusterConfiguration
 apiVersion: kubeadm.k8s.io/v1beta4
 kubernetesVersion: v${K8S_VERSION} # Do not change, set via packer
-controlPlaneEndpoint: "CONTROL_PLANE_ENDPOINT" # Do not change, set via runtime script
 etcd:
   local:
     extraArgs: []
