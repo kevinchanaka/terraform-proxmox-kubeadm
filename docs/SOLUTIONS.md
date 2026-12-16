@@ -43,13 +43,15 @@ inside the trust boundary.
   `/root/node-bootstrap.done` (fully done), plus rootfs-state guards.
 - `kubeadm-config.yaml` uses `ttl: "0"` for the bootstrap token.
 - Joins use file-based discovery via `/root/kubeadm-discovery.conf`, rendered at boot
-  with the endpoint and token; the file uses `insecure-skip-tls-verify: true`.
+  with the endpoint, token, and cluster CA fetched from the `cluster-info` ConfigMap.
 
 Issues:
 
 - Token is world-readable inside the guest and visible in the VM config/API.
 - Token never expires (`ttl: 0`).
-- No CA pinning on join.
+- No CA pinning on join: the CA is fetched over an unverified TLS connection
+  (`curl -k`), since file-based discovery requires `certificate-authority-data` and
+  rejects `insecure-skip-tls-verify`.
 - `--token` on the command line is visible in `ps` while joining.
 - HA joins are missing `--upload-certs` / `--certificate-key`.
 - Token cannot be refreshed without either a long TTL or re-running kubeadm.

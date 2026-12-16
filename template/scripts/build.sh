@@ -125,14 +125,15 @@ systemctl daemon-reload
 systemctl enable node-bootstrap.service
 
 # File-based kubeadm discovery. Placeholders are substituted by node-bootstrap
-# from SMBIOS at first boot, so no cluster credential is baked into the image.
+# at first boot (server/token from SMBIOS, CA from the cluster-info ConfigMap),
+# so no cluster credential or CA is baked into the image.
 log "Writing kubeadm discovery kubeconfig"
 cat > /root/kubeadm-discovery.conf <<'EOF'
 apiVersion: v1
 kind: Config
 clusters:
 - cluster:
-    insecure-skip-tls-verify: true
+    certificate-authority-data: REPLACED_AT_RUNTIME
     server: REPLACED_AT_RUNTIME
   name: kubernetes
 contexts:

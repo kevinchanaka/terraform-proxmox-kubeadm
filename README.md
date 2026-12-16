@@ -76,7 +76,9 @@ export TF_VAR_bootstrap_token=abcdef.0123456789abcdef
 ```
 
 Packer and Terraform read Proxmox credentials from the environment (see
-`.env.template`); `TF_VAR_bootstrap_token` must be a valid kubeadm token.
+`.env.template`); `TF_VAR_bootstrap_token` must be a valid kubeadm token. The
+`Makefile` loads `.env` automatically for every recipe and fails if `.env` is
+missing, so sourcing it is only needed when running standalone scripts.
 
 **2. Create the base OS template (once per Proxmox host)**
 
@@ -116,7 +118,7 @@ started last), so it can take several minutes per node.
 **6. Fetch the kubeconfig and install a CNI**
 
 ```bash
-./scripts/get-kubeconfig.sh 100          # writes ./100-kubeconfig.yaml
+make kubeconfig VMID=100                 # writes ./100-kubeconfig.yaml
 export KUBECONFIG=./100-kubeconfig.yaml
 
 kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
@@ -186,7 +188,8 @@ At startup it:
 
    `node-bootstrap` uses `yq` to render `/root/kubeadm-config.yaml` (sets
    `controlPlaneEndpoint` and appends a runtime `InitConfiguration` document carrying
-   the `bootstrapTokens` entry) and `/root/kubeadm-discovery.conf` (endpoint and token).
+   the `bootstrapTokens` entry) and `/root/kubeadm-discovery.conf` (endpoint and token;
+   joining nodes also inject the cluster CA fetched from the `cluster-info` ConfigMap).
 2. **Prepares persistent storage (control-plane only).** The node's second disk
    (`/dev/sdb`, owned by the data VM) is formatted only if it has no existing
    signature, mounted at `/var/lib/k8s-state`, and bind-mounted into
@@ -199,8 +202,9 @@ At startup it:
    - `worker` — `kubeadm join`
 
    Joins use file-based discovery: the template ships `/root/kubeadm-discovery.conf`
-   with endpoint/token placeholders, and the script substitutes the SMBIOS values
-   before running `kubeadm join --discovery-file`.
+   with endpoint/token placeholders, and the script substitutes the SMBIOS values and
+   injects the cluster CA (from the `kube-public/cluster-info` ConfigMap, which
+   kubeadm's file discovery requires) before running `kubeadm join --discovery-file`.
 4. **Waits for the control plane to be reachable** (control-plane nodes only) by
    polling the API server's `/readyz` endpoint with a bounded timeout.
 5. **Installs and starts `qemu-guest-agent` last.** Terraform treats the agent as the
@@ -302,16 +306,17 @@ boot.
 
 The bootstrap token is delivered through SMBIOS. Its TTL is configurable via
 `bootstrap_token_ttl` and defaults to `"0"` (no expiry). Joins use file-based discovery via
-`/root/kubeadm-discovery.conf`, which is baked with placeholders and rendered with the
-endpoint and token at first boot; it uses `insecure-skip-tls-verify: true`, equivalent
-to no CA pinning. SMBIOS is readable by any local user inside the guest and visible in
-the Proxmox VM config, so this is a homelab convenience rather than a production
-credential model. Improvements to consider:
+`/root/kubeadm-discovery.conf`, which is baked with placeholders and rendered at first
+boot with the endpoint, token, and cluster CA. The CA is fetched from the public
+`cluster-info` ConfigMap over an unverified TLS connection (`curl -k`), so discovery
+still has no CA pinning. SMBIOS is readable by any local user inside the guest and
+visible in the Proxmox VM config, so this is a homelab convenience rather than a
+production credential model. Improvements to consider:
 
 - Set `bootstrap_token_ttl` to a short value and mint join tokens on demand with
   `kubeadm token create`
-- Replace `insecure-skip-tls-verify` with `certificate-authority-data` in the
-  discovery kubeconfig
+- Pin the cluster CA on the CA fetch (e.g. `--discovery-token-ca-cert-hash`, or
+  pre-deliver the CA to the discovery kubeconfig)
 - Keep `/root/kubeadm-discovery.conf` mode `0600` and never log its contents
 - Longer term, use a join service or Cluster API for short-lived per-node credentials
 

@@ -27,6 +27,42 @@ cluster_initialized() {
     kubectl_admin -n kube-system get ds kube-proxy >/dev/null 2>&1
 }
 
+# Joining nodes have no admin.conf yet, so wait on the public /readyz endpoint.
+wait_control_plane_worker() {
+  local deadline=$((SECONDS + CONTROL_PLANE_TIMEOUT))
+  log "Waiting for control plane to be reachable (timeout: ${CONTROL_PLANE_TIMEOUT}s)"
+  until curl -fsSk --connect-timeout 5 --max-time 15 \
+    "https://${CONTROL_PLANE_ENDPOINT}:6443/readyz" >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      err_exit "Control plane not reachable after ${CONTROL_PLANE_TIMEOUT}s"
+    fi
+    sleep 5
+  done
+  log "Control plane is reachable"
+}
+
+# File-based discovery kubeconfigs must carry the cluster CA. The CA is
+# public, so fetch it from the cluster-info ConfigMap (kube-public) and
+# inject it into the discovery kubeconfig.
+fetch_cluster_ca() {
+  local cluster_info ca_data
+  log "Fetching cluster CA from https://${CONTROL_PLANE_ENDPOINT}:6443"
+  cluster_info=$(curl -fsSk --connect-timeout 5 --max-time 15 \
+    "https://${CONTROL_PLANE_ENDPOINT}:6443/api/v1/namespaces/kube-public/configmaps/cluster-info") ||
+    err_exit "Failed to fetch cluster-info ConfigMap from ${CONTROL_PLANE_ENDPOINT}"
+  ca_data=$(yq --input-format=json -r '.data.kubeconfig' <<<"$cluster_info" |
+    yq -r '.clusters[0].cluster["certificate-authority-data"]') ||
+    err_exit "Failed to parse cluster CA from cluster-info ConfigMap"
+  if [[ -z "$ca_data" || "$ca_data" == "null" ]]; then
+    err_exit "Cluster CA missing from cluster-info ConfigMap"
+  fi
+  export CA_DATA="$ca_data"
+  yq -i '
+    .clusters[0].cluster["certificate-authority-data"] = strenv(CA_DATA)
+  ' "$DISCOVERY_CONFIG"
+  unset CA_DATA
+}
+
 # Wait until the local API server reports ready. admin.conf is written during
 # bootstrap; if it is briefly absent, kubectl fails and the loop retries.
 wait_control_plane() {
@@ -189,6 +225,8 @@ if [[ "$ROLE" == "control" || "$ROLE" == "primary-control" ]]; then
     if [[ -f /etc/kubernetes/kubelet.conf ]]; then
       log "Node already joined (kubelet.conf present) — skipping join"
     else
+      wait_control_plane_worker
+      fetch_cluster_ca
       log "Secondary control-plane node — joining cluster (file-based discovery)"
       kubeadm join --discovery-file "$DISCOVERY_CONFIG" --control-plane --ignore-preflight-errors=all
     fi
@@ -200,6 +238,8 @@ elif [[ "$ROLE" == "worker" ]]; then
   elif [[ -f /etc/kubernetes/kubelet.conf ]]; then
     log "Node already joined (kubelet.conf present) — skipping join"
   else
+    wait_control_plane_worker
+    fetch_cluster_ca
     log "Worker node — joining cluster (file-based discovery)"
     kubeadm join --discovery-file "$DISCOVERY_CONFIG"
   fi

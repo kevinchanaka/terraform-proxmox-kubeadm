@@ -30,6 +30,7 @@ resource "proxmox_virtual_environment_vm" "this" {
   }
 
   started = true
+  on_boot = false
 
   disk {
     interface    = "scsi0"

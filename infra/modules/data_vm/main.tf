@@ -16,10 +16,11 @@ resource "proxmox_virtual_environment_vm" "this" {
       datastore_id = var.datastore_id
     }
   }
-
-  lifecycle {
-    # Must be a literal: Terraform does not allow variables in lifecycle rules.
-    # This VM is a disk container — never let Terraform destroy it.
-    prevent_destroy = true
-  }
 }
+
+
+## TEST CASES
+# Build cluster with 1 CP and 2 workers
+# Test CP and worker upgrade
+# Build cluster with 2 CP and 2 workers
+# Test CP and worker upgrade
