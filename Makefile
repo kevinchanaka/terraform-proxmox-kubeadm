@@ -44,7 +44,7 @@ destroy:
 
 build:
 	$(LOAD_ENV)
-	cd template && packer build -var-file=../config/packer.pkrvars.hcl template.pkr.hcl
+	cd template && packer build -timestamp-ui -var-file=../config/packer.pkrvars.hcl template.pkr.hcl
 
 replace-primary:
 	$(LOAD_ENV)

@@ -11,12 +11,23 @@ variable "bootstrap_token" {
 
 variable "bootstrap_token_ttl" {
   type        = string
-  default     = "0"
-  description = "TTL for the kubeadm init bootstrap token: <N>m or <N>h; 0 means never expires (default). Only applied by kubeadm init — changing it on an existing cluster requires minting a new token (preferred) or replacing the primary control-plane node."
+  default     = "2h"
+  description = "TTL for the kubeadm init bootstrap token: <N>m or <N>h (default 2h); 0 means never expires. Only applied by kubeadm init — changing it on an existing cluster requires minting a new token (preferred) or replacing the primary control-plane node."
 
   validation {
     condition     = var.bootstrap_token_ttl == "0" || can(regex("^[0-9]+[mh]$", var.bootstrap_token_ttl))
     error_message = "bootstrap_token_ttl must be a whole number of minutes or hours (e.g. 30m, 24h), or 0."
+  }
+}
+
+variable "certificate_key" {
+  type        = string
+  sensitive   = true
+  description = "Hex-encoded 32-byte AES key used by kubeadm to encrypt/decrypt control-plane certificates for HA joins (set via TF_VAR_certificate_key, e.g. openssl rand -hex 32). Required when more than one control plane node is configured."
+
+  validation {
+    condition     = var.certificate_key == "" || can(regex("^[0-9a-f]{64}$", var.certificate_key))
+    error_message = "certificate_key must be 64 lowercase hex characters (openssl rand -hex 32)."
   }
 }
 

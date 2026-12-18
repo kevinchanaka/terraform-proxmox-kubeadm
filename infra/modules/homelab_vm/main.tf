@@ -3,6 +3,11 @@ resource "proxmox_virtual_environment_vm" "this" {
   name      = var.name
   node_name = var.pve_node
 
+  # Provider operation timeouts in seconds (15 minutes).
+  timeout_clone   = 900
+  timeout_create  = 900
+  timeout_migrate = 900 # provider uses timeout_migrate as the update timeout
+
   clone {
     vm_id = var.template_id
     full  = true
@@ -25,7 +30,7 @@ resource "proxmox_virtual_environment_vm" "this" {
 
   agent {
     enabled = var.qemu_agent_enabled
-    timeout = "15m"
+    timeout = "10m"
     trim    = true
   }
 

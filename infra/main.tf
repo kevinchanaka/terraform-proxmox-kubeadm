@@ -4,30 +4,35 @@ locals {
   )
   cluster_mode = length(var.control_plane_nodes) > 1 ? "high-availability" : "single"
   # Passed to the guests via the SMBIOS product_family field, space-separated:
-  # <endpoint> <mode> <bootstrap-token> <token-ttl>
+  # <endpoint> <mode> <bootstrap-token> <token-ttl> <certificate-key>
   cluster_config = join(" ", [
     local.control_plane_endpoint,
     local.cluster_mode,
     var.bootstrap_token,
     var.bootstrap_token_ttl,
+    var.certificate_key,
   ])
 }
 
-check "ha_requires_endpoint" {
-  assert {
-    condition     = length(var.control_plane_nodes) <= 1 || var.control_plane_endpoint != null
-    error_message = "control_plane_endpoint must be set for high-availability (2+ control plane nodes). Provide a DNS name that fronts the control plane."
-  }
-}
-
-check "unique_vm_ids" {
-  assert {
-    condition = length(distinct(concat(
-      [for n in var.control_plane_nodes : n.id],
-      [for n in var.worker_nodes : n.id],
-      [var.control_plane_data_vm.id],
-    ))) == length(var.control_plane_nodes) + length(var.worker_nodes) + 1
-    error_message = "VM IDs must be unique across control-plane nodes, worker nodes, and the data VM."
+# Hard plan/apply-time validation (check blocks are warnings only).
+resource "terraform_data" "validation" {
+  lifecycle {
+    precondition {
+      condition     = length(var.control_plane_nodes) <= 1 || var.control_plane_endpoint != null
+      error_message = "control_plane_endpoint must be set for high-availability (2+ control plane nodes). Provide a DNS name that fronts the control plane."
+    }
+    precondition {
+      condition     = length(var.control_plane_nodes) <= 1 || can(regex("^[0-9a-f]{64}$", var.certificate_key))
+      error_message = "certificate_key must be set for high-availability (2+ control plane nodes). Generate one with: openssl rand -hex 32 and export TF_VAR_certificate_key."
+    }
+    precondition {
+      condition = length(distinct(concat(
+        [for n in var.control_plane_nodes : n.id],
+        [for n in var.worker_nodes : n.id],
+        [var.control_plane_data_vm.id],
+      ))) == length(var.control_plane_nodes) + length(var.worker_nodes) + 1
+      error_message = "VM IDs must be unique across control-plane nodes, worker nodes, and the data VM."
+    }
   }
 }
 

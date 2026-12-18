@@ -1,4 +1,4 @@
-# Bootstrap Credential & Discovery — Solutions and Trade-offs
+# Bootstrap Credential & Discovery — Design and Trade-offs
 
 How a Proxmox VM receives the credentials it needs to join the kubeadm cluster, and
 how it discovers the control plane. This captures the options discussed, with their
@@ -53,7 +53,9 @@ Issues:
   (`curl -k`), since file-based discovery requires `certificate-authority-data` and
   rejects `insecure-skip-tls-verify`.
 - `--token` on the command line is visible in `ps` while joining.
-- HA joins are missing `--upload-certs` / `--certificate-key`.
+- HA joins use a static `certificate_key` delivered via SMBIOS; the `kubeadm-certs`
+  Secret expires after 2 hours, so replacement secondary control-plane joins require
+  re-uploading certs on the primary.
 - Token cannot be refreshed without either a long TTL or re-running kubeadm.
 
 ---
@@ -397,8 +399,9 @@ independent of the worker-token story.
 
 ## 6. Open issues
 
-- **HA joins**: `--upload-certs` / `--certificate-key` are not implemented; a
-  replacement control-plane node cannot currently join weeks later.
+- **HA joins**: the static certificate key enables initial control-plane joins, but
+  the `kubeadm-certs` Secret expires after 2 hours; a replacement control-plane node
+  cannot join weeks later without re-uploading certs on the primary.
 - **Readiness**: the provider waits for qemu-guest-agent; moving the agent install
   earlier (needed for agent-based delivery) decouples "VM ready" from "bootstrap done".
 - **Terraform state**: tokens passed as variables or created by the `kubernetes`
