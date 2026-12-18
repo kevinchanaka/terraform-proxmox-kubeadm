@@ -1,6 +1,7 @@
 # Kubeadm cluster configuration
 # Refer here for full reference: https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/
-# controlPlaneEndpoint and InitConfiguration are managed at runtime.
+# controlPlaneEndpoint and InitConfiguration/JoinConfiguration are applied at
+# runtime to a merged copy of this file.
 
 kind: ClusterConfiguration
 apiVersion: kubeadm.k8s.io/v1beta4

@@ -12,6 +12,16 @@ The cluster bootstrap (`node-bootstrap.service`) needs a kubeadm bootstrap token
 for control-plane joins, a certificate key) before the node can join. Today these are
 fixed values delivered through SMBIOS.
 
+Requirements for any solution:
+
+- **Declarative.** Node definitions, roles, and bootstrap inputs are managed through
+  Terraform; normal provisioning and lifecycle changes should converge from
+  configuration without imperative per-node commands or manual runbooks.
+- **No SSH access to nodes (ideally).** Bootstrap must run unattended inside the guest
+  (cloud-init/systemd/Packer), using Proxmox API, SMBIOS, or cloud-init as delivery
+  channels. SSH into cluster nodes should be an explicit break-glass escape hatch, not
+  part of the normal workflow.
+
 Constraints that shape every solution:
 
 - **Proxmox has no instance-identity metadata service.** There is no equivalent of
@@ -25,9 +35,9 @@ Constraints that shape every solution:
 - **Terraform is not a scheduler.** It has no "run on every apply" hook, no auto-renew,
   and any rotating value embedded in a VM resource causes churn.
 
-Realistic goals: short-lived credentials, least privilege, revocable, not exposed to
-unprivileged guest users, not in logs or git — while accepting that the Proxmox host is
-inside the trust boundary.
+Realistic goals: declarative lifecycle with no hands-on node SSH, short-lived
+credentials, least privilege, revocable, not exposed to unprivileged guest users, not in
+logs or git — while accepting that the Proxmox host is inside the trust boundary.
 
 ---
 
@@ -35,24 +45,29 @@ inside the trust boundary.
 
 - Terraform sets SMBIOS per VM:
   - `product_name` — `primary-control` | `control` | `worker`
-  - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token>`
-- `node-bootstrap.sh` renders `/root/kubeadm-config.yaml`, prepares the persistent
-  disk on control-plane nodes, runs `kubeadm init` / `join`, waits for `/readyz`, then
-  installs and starts `qemu-guest-agent` (Terraform's readiness signal).
+  - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token> <token-ttl> <certificate-key>`
+- `node-bootstrap.sh` generates `/root/kubeadm-node-config.yaml` (`InitConfiguration`
+  or `JoinConfiguration`), merges it with the baked `/root/kubeadm-config.yaml` into
+  `/root/kubeadm-config-parsed.yaml`, prepares the persistent disk on control-plane
+  nodes, runs `kubeadm init` / `join --config`, waits for `/readyz`, then installs and
+  starts `qemu-guest-agent` (Terraform's readiness signal).
 - Idempotency: `/root/node-kubeadm.done` (init/join done) and
   `/root/node-bootstrap.done` (fully done), plus rootfs-state guards.
-- `kubeadm-config.yaml` uses `ttl: "0"` for the bootstrap token.
-- Joins use file-based discovery via `/root/kubeadm-discovery.conf`, rendered at boot
-  with the endpoint, token, and cluster CA fetched from the `cluster-info` ConfigMap.
+- The bootstrap token TTL is configurable via `bootstrap_token_ttl` (default `2h`; the
+  sample `config/terraform.tfvars` currently sets `"0"`).
+- Joins use `discovery.bootstrapToken` in `JoinConfiguration` with
+  `unsafeSkipCAVerification: true`; no separate discovery kubeconfig is used.
 
 Issues:
 
 - Token is world-readable inside the guest and visible in the VM config/API.
-- Token never expires (`ttl: 0`).
-- No CA pinning on join: the CA is fetched over an unverified TLS connection
-  (`curl -k`), since file-based discovery requires `certificate-authority-data` and
-  rejects `insecure-skip-tls-verify`.
-- `--token` on the command line is visible in `ps` while joining.
+- Token expiry depends on configuration; the sample currently uses `ttl: 0` (never
+  expires).
+- No CA pinning on join: `discovery.bootstrapToken` uses
+  `unsafeSkipCAVerification: true`, so kubeadm fetches `cluster-info` over an
+  unverified TLS connection.
+- Token and certificate key are stored in `/root/kubeadm-*-config*.yaml` (mode
+  `0600`, under `/root`); the token is no longer on the command line.
 - HA joins use a static `certificate_key` delivered via SMBIOS; the `kubeadm-certs`
   Secret expires after 2 hours, so replacement secondary control-plane joins require
   re-uploading certs on the primary.
@@ -325,10 +340,10 @@ Middle ground: keep bash, split into functions with a `main` guard for bats test
 
 ### 5.1 Chosen approach: a hardened long-lived token
 
-For this repo (single control plane, trusted homelab, declarative Terraform), the best
-balance is to keep the static bootstrap token and treat it as a **long-lived join
-password**, not a per-node secret. It is the only option that keeps Terraform purely
-declarative with no new infrastructure.
+For this repo (single control plane, trusted homelab, declarative Terraform, and
+ideally no SSH access to nodes), the best balance is to keep the static bootstrap token
+and treat it as a **long-lived join password**, not a per-node secret. It is the only
+option that keeps Terraform purely declarative with no new infrastructure.
 
 Changes to make:
 
@@ -397,7 +412,71 @@ independent of the worker-token story.
 
 ---
 
-## 6. Open issues
+## 6. Decision: dynamic Init/Join configuration
+
+**Decision (2026-12-19):** replace the separate file-based discovery kubeconfig with
+runtime-generated kubeadm configuration documents. `node-bootstrap.sh` generates an
+`InitConfiguration` (primary) or `JoinConfiguration` (joins) from SMBIOS, merges it
+with the immutable base config into a single parsed file, and passes that file to
+`kubeadm init` / `kubeadm join` via `--config`.
+
+### Files
+
+| File | Owner | Contents |
+|---|---|---|
+| `/root/kubeadm-config.yaml` | Packer (`config/kubeadm-config.yaml`) | Immutable base: `ClusterConfiguration`, `KubeletConfiguration`, `KubeProxyConfiguration`. `kubernetesVersion` rendered at image build. |
+| `/root/kubeadm-node-config.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Only `InitConfiguration` or `JoinConfiguration`. |
+| `/root/kubeadm-config-parsed.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Fresh copy of the base with `controlPlaneEndpoint` set, plus the generated node config document appended. Passed to kubeadm. |
+
+Generated node config by role:
+
+- **primary-control** — `InitConfiguration` with `bootstrapTokens: [{token, ttl}]`,
+  plus `certificateKey` in HA mode.
+- **control** — `JoinConfiguration` with
+  `discovery.bootstrapToken: {token, apiServerEndpoint, unsafeSkipCAVerification: true}`
+  and `controlPlane.certificateKey`.
+- **worker** — the same `JoinConfiguration` without `controlPlane`.
+
+`kubeadm init` still receives `--upload-certs` (HA) and the `--skip-token-print` /
+`--skip-certificate-key-print` flags; the token and certificate key are no longer in
+argv. `kubeadm join` is invoked as `kubeadm join --config <parsed>` (with
+`--ignore-preflight-errors=all` for secondary control planes, preserving previous
+behavior).
+
+### Rationale
+
+- The base config stays immutable and tied to the image build; runtime values are
+  isolated in generated files that are cleanly overwritten on every retry.
+- Discovery lives where the kubeadm v1beta4 API puts it (`JoinConfiguration`), so the
+  template no longer needs a placeholder discovery kubeconfig, a CA fetch from
+  `cluster-info`, or `secret`-bearing logic split across two formats.
+- Moving `certificateKey` into `InitConfiguration`/`JoinConfiguration` removes it
+  from the process command line while keeping it in a root-only (`0600`) file.
+- `InitConfiguration`/`JoinConfiguration` also gives a natural place for future fields
+  such as `localAPIEndpoint.advertiseAddress` and config-level preflight settings.
+
+### Trade-offs and caveats
+
+- `unsafeSkipCAVerification: true` has the same trust level as the previous `curl -k`
+  CA fetch. Switch to `discovery.bootstrapToken.caCertHashes` when CA pinning is
+  desired.
+- `kubeadm join --config <parsed>` ignores the base
+  `ClusterConfiguration`/`KubeletConfiguration`/`KubeProxyConfiguration` documents and
+  logs a warning for each; if clean join logs are required, point joins at
+  `kubeadm-node-config.yaml` or trim the parsed file for join roles.
+- The generated files contain the bootstrap token and (in HA) the certificate key;
+  both are `0600` under `/root` (`0700`). SMBIOS remains the delivery channel and
+  therefore still exposes them to the guest and Proxmox config.
+- The base file must contain only the base kinds; appending a second
+  `InitConfiguration`/`JoinConfiguration` would trigger kubeadm's duplicate-kind error.
+- `kubeadm init` still needs the `--upload-certs` CLI flag to trigger the upload phase
+  even though the key is in `InitConfiguration`.
+- This gives up the future HTTPS-URL/`tokenFile` discovery options described in B3
+  unless file-based discovery is reintroduced (e.g. as part of a join service).
+
+---
+
+## 7. Open issues
 
 - **HA joins**: the static certificate key enables initial control-plane joins, but
   the `kubeadm-certs` Secret expires after 2 hours; a replacement control-plane node
@@ -412,10 +491,13 @@ independent of the worker-token story.
 
 ---
 
-## 7. References
+## 8. References
 
 - kubeadm join (token and file/HTTPS discovery):
   https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/
+- kubeadm v1beta4 configuration API (`InitConfiguration`, `JoinConfiguration`,
+  `JoinControlPlane`, `FileDiscovery`):
+  https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/
 - kubeconfig v1 API (`tokenFile`, `auth-provider`, CA data):
   https://kubernetes.io/docs/reference/config-api/kubeconfig.v1/
 - Proxmox QEMU agent API (exec, file-read/file-write):

@@ -124,31 +124,6 @@ systemctl daemon-reload
 # enable only, do not start, requires data passed at runtime
 systemctl enable node-bootstrap.service
 
-# File-based kubeadm discovery. Placeholders are substituted by node-bootstrap
-# at first boot (server/token from SMBIOS, CA from the cluster-info ConfigMap),
-# so no cluster credential or CA is baked into the image.
-log "Writing kubeadm discovery kubeconfig"
-cat > /root/kubeadm-discovery.conf <<'EOF'
-apiVersion: v1
-kind: Config
-clusters:
-- cluster:
-    certificate-authority-data: REPLACED_AT_RUNTIME
-    server: REPLACED_AT_RUNTIME
-  name: kubernetes
-contexts:
-- context:
-    cluster: kubernetes
-    user: tls-bootstrap-token-user
-  name: tls-bootstrap-token-user@kubernetes
-current-context: tls-bootstrap-token-user@kubernetes
-users:
-- name: tls-bootstrap-token-user
-  user:
-    token: REPLACED_AT_RUNTIME
-EOF
-chmod 0600 /root/kubeadm-discovery.conf
-
 log "Enable services"
 systemctl enable multipathd
 systemctl enable open-iscsi

@@ -4,13 +4,14 @@ set -euo pipefail
 PERSIST_DISK="/dev/sdb"
 MOUNT_POINT="/var/lib/k8s-state"
 KUBEADM_CONFIG="/root/kubeadm-config.yaml"
-DISCOVERY_CONFIG="/root/kubeadm-discovery.conf"
+KUBEADM_NODE_CONFIG="/root/kubeadm-node-config.yaml"
+KUBEADM_PARSED_CONFIG="/root/kubeadm-config-parsed.yaml"
 KUBEADM_MARKER="/root/node-kubeadm.done"
 KUBECONFIG_ADMIN="/etc/kubernetes/admin.conf"
 CONTROL_PLANE_TIMEOUT="${CONTROL_PLANE_TIMEOUT:-600}" # seconds
 
 # Exported so yq's strenv() can read them
-export CONTROL_PLANE_ENDPOINT BOOTSTRAP_TOKEN KUBEADM_ENDPOINT TOKEN_TTL
+export CONTROL_PLANE_ENDPOINT BOOTSTRAP_TOKEN KUBEADM_ENDPOINT TOKEN_TTL CERTIFICATE_KEY CONTROL_PLANE_API
 
 log() { echo "[node-bootstrap] $1"; }
 err_exit() { echo "[node-bootstrap] ERROR: $1"; exit 1; }
@@ -43,28 +44,6 @@ wait_control_plane() {
     sleep 5
   done
   log "Control plane is reachable"
-}
-
-# File-based discovery kubeconfigs must carry the cluster CA. The CA is
-# public, so fetch it from the cluster-info ConfigMap (kube-public) and
-# inject it into the discovery kubeconfig.
-fetch_cluster_ca() {
-  local cluster_info ca_data
-  log "Fetching cluster CA from https://${CONTROL_PLANE_ENDPOINT}:6443"
-  cluster_info=$(curl -fsSk --connect-timeout 5 --max-time 15 \
-    "https://${CONTROL_PLANE_ENDPOINT}:6443/api/v1/namespaces/kube-public/configmaps/cluster-info") ||
-    err_exit "Failed to fetch cluster-info ConfigMap from ${CONTROL_PLANE_ENDPOINT}"
-  ca_data=$(yq --input-format=json -r '.data.kubeconfig' <<<"$cluster_info" |
-    yq -r '.clusters[0].cluster["certificate-authority-data"]') ||
-    err_exit "Failed to parse cluster CA from cluster-info ConfigMap"
-  if [[ -z "$ca_data" || "$ca_data" == "null" ]]; then
-    err_exit "Cluster CA missing from cluster-info ConfigMap"
-  fi
-  export CA_DATA="$ca_data"
-  yq -i '
-    .clusters[0].cluster["certificate-authority-data"] = strenv(CA_DATA)
-  ' "$DISCOVERY_CONFIG"
-  unset CA_DATA
 }
 
 ensure_fstab_entry() {
@@ -171,7 +150,6 @@ if [[ "$ROLE" != "primary-control" && -z "$CONTROL_PLANE_ENDPOINT" ]]; then
   err_exit "Control plane endpoint missing from SMBIOS product_family"
 fi
 
-# Render the runtime values into kubeadm-config.yaml.
 case "$CLUSTER_MODE" in
   high-availability)
     if [[ -z "$CONTROL_PLANE_ENDPOINT" ]]; then
@@ -192,34 +170,48 @@ case "$CLUSTER_MODE" in
     ;;
 esac
 
+# Generate the role-specific kubeadm config (InitConfiguration or
+# JoinConfiguration) dynamically. Overwritten on every rerun.
+if [[ "$ROLE" == "primary-control" ]]; then
+  yq -n '
+    {"apiVersion": "kubeadm.k8s.io/v1beta4",
+     "kind": "InitConfiguration",
+     "bootstrapTokens": [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": strenv(TOKEN_TTL)}]}
+  ' > "$KUBEADM_NODE_CONFIG"
+  if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
+    yq -i '.certificateKey = strenv(CERTIFICATE_KEY)' "$KUBEADM_NODE_CONFIG"
+  fi
+else
+  CONTROL_PLANE_API="${CONTROL_PLANE_ENDPOINT}:6443"
+  yq -n '
+    {"apiVersion": "kubeadm.k8s.io/v1beta4",
+     "kind": "JoinConfiguration",
+     "discovery": {
+       "bootstrapToken": {
+         "token": strenv(BOOTSTRAP_TOKEN),
+         "apiServerEndpoint": strenv(CONTROL_PLANE_API),
+         "unsafeSkipCAVerification": true
+       }
+     }}
+  ' > "$KUBEADM_NODE_CONFIG"
+  if [[ "$ROLE" == "control" ]]; then
+    yq -i '.controlPlane.certificateKey = strenv(CERTIFICATE_KEY)' "$KUBEADM_NODE_CONFIG"
+  fi
+fi
+chmod 0600 "$KUBEADM_NODE_CONFIG"
+
+# Merge the baked base config with the generated node config into a fresh file
+# used by kubeadm. The base file stays unmodified.
+cp "$KUBEADM_CONFIG" "$KUBEADM_PARSED_CONFIG"
 yq -i '
   with(select(.kind == "ClusterConfiguration");
     .controlPlaneEndpoint = strenv(KUBEADM_ENDPOINT))
-' "$KUBEADM_CONFIG"
-
-# Add the InitConfiguration document (bootstrap token) at the end of the file,
-# or update it if it is already present.
-if yq -e 'select(.kind == "InitConfiguration")' "$KUBEADM_CONFIG" >/dev/null 2>&1; then
-  yq -i '
-    with(select(.kind == "InitConfiguration");
-      .bootstrapTokens = [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": strenv(TOKEN_TTL)}])
-  ' "$KUBEADM_CONFIG"
-else
-  {
-    printf '\n---\n'
-    yq -n '
-      {"apiVersion": "kubeadm.k8s.io/v1beta4",
-       "kind": "InitConfiguration",
-       "bootstrapTokens": [{"token": strenv(BOOTSTRAP_TOKEN), "ttl": strenv(TOKEN_TTL)}]}
-    '
-  } >> "$KUBEADM_CONFIG"
-fi
-
-# File-based discovery kubeconfig. Always uses the control plane endpoint.
-yq -i '
-  .clusters[0].cluster.server = "https://" + strenv(CONTROL_PLANE_ENDPOINT) + ":6443" |
-  .users[0].user.token = strenv(BOOTSTRAP_TOKEN)
-' "$DISCOVERY_CONFIG"
+' "$KUBEADM_PARSED_CONFIG"
+{
+  printf '\n---\n'
+  cat "$KUBEADM_NODE_CONFIG"
+} >> "$KUBEADM_PARSED_CONFIG"
+chmod 0600 "$KUBEADM_PARSED_CONFIG"
 
 case "$ROLE" in
   primary-control)
@@ -238,10 +230,10 @@ case "$ROLE" in
     else
       log "Primary control-plane node — running kubeadm init"
       if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
-        kubeadm init --config "$KUBEADM_CONFIG" --ignore-preflight-errors=all --skip-token-print \
-          --upload-certs --certificate-key "$CERTIFICATE_KEY" --skip-certificate-key-print
+        kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print \
+          --upload-certs --skip-certificate-key-print
       else
-        kubeadm init --config "$KUBEADM_CONFIG" --ignore-preflight-errors=all --skip-token-print --skip-certificate-key-print
+        kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print --skip-certificate-key-print
       fi
     fi
     ;;
@@ -255,10 +247,8 @@ case "$ROLE" in
       log "Node already joined (kubelet.conf present) — skipping join"
     else
       wait_control_plane public
-      fetch_cluster_ca
-      log "Secondary control-plane node — joining cluster (file-based discovery)"
-      kubeadm join --discovery-file "$DISCOVERY_CONFIG" --control-plane \
-        --certificate-key "$CERTIFICATE_KEY" --ignore-preflight-errors=all
+      log "Secondary control-plane node — joining cluster (bootstrap token discovery)"
+      kubeadm join --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all
     fi
     ;;
   worker)
@@ -268,9 +258,8 @@ case "$ROLE" in
       log "Node already joined (kubelet.conf present) — skipping join"
     else
       wait_control_plane public
-      fetch_cluster_ca
-      log "Worker node — joining cluster (file-based discovery)"
-      kubeadm join --discovery-file "$DISCOVERY_CONFIG"
+      log "Worker node — joining cluster (bootstrap token discovery)"
+      kubeadm join --config "$KUBEADM_PARSED_CONFIG"
     fi
     ;;
 esac

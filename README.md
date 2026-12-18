@@ -188,10 +188,11 @@ At startup it:
    - `product_name` — `primary-control`, `control`, or `worker`
    - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token> <token-ttl> <certificate-key>` (ttl defaults to `2h`; certificate key is required for HA)
 
-   `node-bootstrap` uses `yq` to render `/root/kubeadm-config.yaml` (sets
-   `controlPlaneEndpoint` and appends a runtime `InitConfiguration` document carrying
-   the `bootstrapTokens` entry) and `/root/kubeadm-discovery.conf` (endpoint and token;
-   joining nodes also inject the cluster CA fetched from the `cluster-info` ConfigMap).
+   `node-bootstrap` generates a role-specific `/root/kubeadm-node-config.yaml`
+   (`InitConfiguration` for the primary, `JoinConfiguration` for joins) and merges it
+   with the baked `/root/kubeadm-config.yaml` into `/root/kubeadm-config-parsed.yaml`
+   (also applying `controlPlaneEndpoint`). Both generated files are overwritten on each
+   rerun and mode `0600`.
 2. **Prepares persistent storage (control-plane only).** The node's second disk
    (`/dev/sdb`, owned by the data VM) is formatted only if it has no existing
    signature, mounted at `/var/lib/k8s-state`, and bind-mounted into
@@ -199,14 +200,9 @@ At startup it:
    `x-systemd.requires-mounts-for`, so systemd cannot mount them before the state
    disk is ready.
 3. **Runs the kubeadm operation for its role:**
-   - `primary-control` — `kubeadm init` (in HA mode also `--upload-certs` with the configured certificate key)
-   - `control` — `kubeadm join --control-plane --certificate-key`
-   - `worker` — `kubeadm join`
-
-   Joins use file-based discovery: the template ships `/root/kubeadm-discovery.conf`
-   with endpoint/token placeholders, and the script substitutes the SMBIOS values and
-   injects the cluster CA (from the `kube-public/cluster-info` ConfigMap, which
-   kubeadm's file discovery requires) before running `kubeadm join --discovery-file`.
+   - `primary-control` — `kubeadm init --config ...` (in HA mode also `--upload-certs`; `bootstrapTokens` and `certificateKey` live in `InitConfiguration`)
+   - `control` — `kubeadm join --config ...` (`JoinConfiguration` with `discovery.bootstrapToken` and `controlPlane.certificateKey`)
+   - `worker` — `kubeadm join --config ...` (`JoinConfiguration` with `discovery.bootstrapToken`)
 4. **Waits for the control plane to be reachable** (control-plane nodes only) by
    polling the API server's `/readyz` endpoint with a bounded timeout.
 5. **Installs and starts `qemu-guest-agent` last.** Terraform treats the agent as the
@@ -318,19 +314,21 @@ boot.
 
 The bootstrap token (and, in HA mode, the certificate key) is delivered through
 SMBIOS. The token TTL is configurable via
-`bootstrap_token_ttl` and defaults to `"2h"` (set `"0"` for no expiry). Joins use file-based discovery via
-`/root/kubeadm-discovery.conf`, which is baked with placeholders and rendered at first
-boot with the endpoint, token, and cluster CA. The CA is fetched from the public
-`cluster-info` ConfigMap over an unverified TLS connection (`curl -k`), so discovery
-still has no CA pinning. SMBIOS is readable by any local user inside the guest and
-visible in the Proxmox VM config, so this is a homelab convenience rather than a
-production credential model. Improvements to consider:
+`bootstrap_token_ttl` and defaults to `"2h"` (set `"0"` for no expiry). Joins use
+bootstrap-token discovery embedded in `JoinConfiguration`
+(`discovery.bootstrapToken` with `unsafeSkipCAVerification: true`), so kubeadm fetches
+`cluster-info` over an unverified TLS connection with no CA pinning. The generated
+`/root/kubeadm-node-config.yaml` and `/root/kubeadm-config-parsed.yaml` contain the
+token/certificate key and are mode `0600` under `/root`. SMBIOS is readable by any
+local user inside the guest and visible in the Proxmox VM config, so this is a
+homelab convenience rather than a production credential model. Improvements to
+consider:
 
 - Set `bootstrap_token_ttl` to a short value and mint join tokens on demand with
   `kubeadm token create`
-- Pin the cluster CA on the CA fetch (e.g. `--discovery-token-ca-cert-hash`, or
-  pre-deliver the CA to the discovery kubeconfig)
-- Keep `/root/kubeadm-discovery.conf` mode `0600` and never log its contents
+- Pin the cluster CA with `discovery.bootstrapToken.caCertHashes` instead of
+  `unsafeSkipCAVerification`
+- Keep the generated kubeadm config files mode `0600` and never log their contents
 - Longer term, use a join service or Cluster API for short-lived per-node credentials
 
 See https://kubernetes.io/docs/reference/setup-tools/kubeadm/kubeadm-join/#discovering-what-cluster-ca-to-trust
