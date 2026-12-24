@@ -7,6 +7,9 @@ Proof-of-concept codebase to provision a Kubernetes homelab using the following 
 
 Terraform declaratively defines the VMs, and Kubernetes version updates are facilitated via node replacement.
 
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for flow diagrams of the build,
+provisioning, and node-bootstrap lifecycle, plus a reading guide.
+
 ## Configuration
 
 Non-secret configuration lives in `config/`:
@@ -54,8 +57,11 @@ on an existing cluster, either:
   echo "${TOKEN_ID}.${TOKEN_SECRET}"
   ```
 
-- **Replace the primary control-plane node.** A replacement VM re-runs `kubeadm init`
-  with the new `bootstrap_token_ttl` and re-creates the token with the new expiry:
+- **Replace the primary control-plane node (single-CP / init path only).** A
+  replacement VM re-runs `kubeadm init` with the new `bootstrap_token_ttl` and
+  re-creates the token with the new expiry. In HA, a reachable replacement primary
+  joins the existing cluster instead and does not create/replace the token, so mint a
+  new token as above in that case:
 
   ```bash
   terraform -chdir=infra apply -var-file=../config/terraform.tfvars \
@@ -189,10 +195,13 @@ At startup it:
    - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token> <token-ttl> <certificate-key>` (ttl defaults to `2h`; certificate key is required for HA)
 
    `node-bootstrap` generates a role-specific `/root/kubeadm-node-config.yaml`
-   (`InitConfiguration` for the primary, `JoinConfiguration` for joins) and merges it
+   (`InitConfiguration` for a new primary, `JoinConfiguration` for joins) and merges it
    with the baked `/root/kubeadm-config.yaml` into `/root/kubeadm-config-parsed.yaml`
    (also applying `controlPlaneEndpoint`). Both generated files are overwritten on each
-   rerun and mode `0600`.
+   rerun and mode `0600`. A primary-control node in HA mode joins the existing cluster
+   when `control_plane_endpoint` is reachable (or waits if it has retained data but the
+   endpoint is temporarily unreachable); it only runs `kubeadm init` when the endpoint
+   is unreachable and there is no retained data (or in single mode).
 2. **Prepares persistent storage (control-plane only).** The node's second disk
    (`/dev/sdb`, owned by the data VM) is formatted only if it has no existing
    signature, mounted at `/var/lib/k8s-state`, and bind-mounted into
@@ -200,8 +209,8 @@ At startup it:
    `x-systemd.requires-mounts-for`, so systemd cannot mount them before the state
    disk is ready.
 3. **Runs the kubeadm operation for its role:**
-   - `primary-control` — `kubeadm init --config ...` (in HA mode also `--upload-certs`; `bootstrapTokens` and `certificateKey` live in `InitConfiguration`)
-   - `control` — `kubeadm join --config ...` (`JoinConfiguration` with `discovery.bootstrapToken` and `controlPlane.certificateKey`)
+   - `primary-control` — `kubeadm init --config ...` for a new cluster/single mode (in HA also `--upload-certs`; `bootstrapTokens` and `certificateKey` live in `InitConfiguration`), or `kubeadm join --config ...` for an HA replacement. In HA it refreshes `kubeadm-certs` after init/join.
+   - `control` — `kubeadm join --config ...` (`JoinConfiguration` with `discovery.bootstrapToken`; `controlPlane.certificateKey` when the disk is fresh, omitted when retained PKI is present)
    - `worker` — `kubeadm join --config ...` (`JoinConfiguration` with `discovery.bootstrapToken`)
 4. **Waits for the control plane to be reachable** (control-plane nodes only) by
    polling the API server's `/readyz` endpoint with a bounded timeout.
@@ -219,10 +228,12 @@ or an already-initialized cluster) and never force-formats a disk that has a sig
 **Not handled here:** no CNI is installed, so the node stays `NotReady` until
 Flannel/Cilium (or similar) is applied.
 
-HA control-plane joins use the static `certificate_key` (`--upload-certs` on init,
-`--certificate-key` on join). The `kubeadm-certs` Secret expires after two hours, so
-before adding or replacing a secondary control-plane node later, re-upload the
-certificates on the primary:
+HA control-plane joins use a static `certificate_key`. The primary uploads certs on
+init/join and refreshes `kubeadm-certs` afterward. A replacement control-plane node
+with retained PKI joins using its local certificates (no certificate key / 2h Secret
+dependency). A control-plane node with a fresh disk (initial secondary, a new node, or
+lost data) still needs a valid `kubeadm-certs` Secret; because it expires after two
+hours, refresh it on the primary before such a join:
 
 ```bash
 kubeadm init phase upload-certs --upload-certs --certificate-key <certificate-key> --skip-certificate-key-print
@@ -289,11 +300,12 @@ drain`) before replacing them; Terraform does not drain.
   root filesystem).
 - On a single control-plane cluster, the replacement primary runs `kubeadm init`
   again, reusing the existing etcd/PKI on the data disk.
-- HA joins use the static `certificate_key`; because the `kubeadm-certs` Secret
-  expires after two hours, re-run `kubeadm init phase upload-certs --upload-certs
-  --certificate-key <certificate-key>` on the primary before replacing a secondary
-  control-plane node. A replacement primary should join the existing cluster rather
-  than re-init, which is not implemented yet.
+- In HA, a replacement primary joins the existing cluster when the endpoint is
+  reachable (or waits for it when retained data exists), then refreshes
+  `kubeadm-certs`. Replacement secondaries with retained PKI join using their local
+  certificates without needing the 2h `kubeadm-certs` Secret; fresh-disk nodes still
+  need a current Secret (refresh with `kubeadm init phase upload-certs` or by
+  replacing the primary).
 
 If you must reuse a template ID, force replacement explicitly:
 

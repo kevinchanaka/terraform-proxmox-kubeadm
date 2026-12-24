@@ -13,15 +13,15 @@ not depend on SSH access to cluster nodes. Most provisioning already meets this
 | Issue | Why it strains the requirement |
 |---|---|
 | #1 | Data disk ownership is positional, so declarative node removal is unsafe/wrong. |
-| #2 | The declarative re-init path is unsupported; the supported join path needs manual etcd cleanup/SSH today. |
+| #2 | HA primary replacement now joins the existing cluster unattended; remaining dependencies are token/cert lifecycle (#4) and identity cleanup (#3). |
 | #3 | Identity-change cleanup (`etcdctl member remove`, clearing etcd data) requires manual node access. |
-| #4 | Re-uploading certs / rotating cert key and token currently needs manual commands on the primary (SSH). |
+| #4 | The primary refreshes `kubeadm-certs` after init/join, and retained-PKI replacements avoid it; fresh-disk CP joins >2h and token rotation still need automation. |
 | #6 | The HA endpoint/LB/VIP is an external manual prerequisite, not managed or validated by Terraform. |
 | #9 | Recovering a partial join currently has no unattended cleanup path. |
 | #21 | `get-kubeconfig.sh`/`pve-run.sh` SSH to the Proxmox host (not cluster nodes), so they are an operator-tool exception. |
 
 The main work needed to satisfy the requirement is: safe declarative data-disk
-ownership, automated in-guest cert re-upload/key rotation, and automated
+ownership, automated token/cert lifecycle for fresh-disk joins, and automated
 control-plane reset/join recovery.
 
 ## Critical
@@ -51,36 +51,36 @@ by list position; define whether removing a node deletes or retains its disk;
 restore `prevent_destroy` if intended; add a plan/apply test for removing a
 node.
 
-### 2. Primary control-plane replacement re-runs `kubeadm init` on existing etcd/PKI in HA
-
-`node-bootstrap.sh` runs `kubeadm init` again on a replacement primary because
-the fresh root filesystem loses `admin.conf` and the markers, while the retained
-data disk still contains `/var/lib/etcd` and `/etc/kubernetes/pki`.
-
-- This is not an upstream-supported HA workflow; kubeadm documents `kubeadm join
-  --control-plane` for additional control planes and `kubeadm reset`/etcd member
-  removal for departing nodes.
-- With other etcd members already in the cluster, re-running init relies on
-  preflight errors being ignored (`--ignore-preflight-errors=all`), same-member
-  identity reuse, and quorum during downtime.
-- It works as a homelab convenience for a single CP node, but is untested/risky
-  in HA.
-
-**Alternative for key rotation without re-init:** `kubeadm init phase
-upload-certs --upload-certs --certificate-key <key> --skip-certificate-key-print`
-regenerates/overwrites `kubeadm-certs`, and a bootstrap token can be created with
-a `bootstrap-token-*` Secret or `kubeadm token create`.
-
-**Fix:** implement/document the supported HA transaction (remove old etcd member
-and Node, upload certs, mint token, `kubeadm join --control-plane`), or restrict
-the re-init path to single-CP clusters and document the limitation clearly.
-
-**Requirement note:** the current re-init path is unattended/declarative but
-unsupported; the supported join-based replacement currently needs manual etcd
-member cleanup (SSH/etcdctl), so it does not yet meet the declarative/no-node-SSH
-requirement without additional in-guest automation.
-
 ## High
+
+### 2. Primary replacement: HA join requires a valid bootstrap token; single-CP still re-inits on retained etcd/PKI
+
+`node-bootstrap.sh` now chooses the HA primary action at boot:
+
+- endpoint reachable -> `kubeadm join --control-plane` (using local PKI when retained)
+- retained `ca.crt`/etcd member directory but endpoint unreachable -> wait/retry
+  (never re-init over existing cluster data)
+- no retained state + endpoint unreachable, or single mode -> `kubeadm init`
+
+After HA init/join it refreshes `kubeadm-certs` with the configured certificate key.
+
+Remaining caveats:
+
+- Join requires a valid bootstrap token in the cluster. If `bootstrap_token_ttl` is
+  finite and the token has expired, a replacement primary cannot join and has no
+  local `admin.conf` to mint a new token. The sample `ttl = 0` avoids this; otherwise
+  token refresh is manual (see item 4).
+- A fresh-disk primary join (data disk lost while the cluster still exists) requires a
+  valid `kubeadm-certs` Secret and certificate key; if the Secret expired, join fails
+  until certs are re-uploaded on a surviving control plane.
+- Single-CP replacement is unchanged and still runs `kubeadm init` over retained
+  etcd/PKI (unsupported upstream; accepted homelab tradeoff).
+- The join path depends on retained-member identity behavior in item 3; test on a
+  disposable cluster.
+
+**Requirement note:** the HA path is now declarative/unattended; remaining operator
+dependencies are token/certificate-key lifecycle (item 4) and cleanup when node
+identity changes (item 3).
 
 ### 3. Secondary control-plane replacement with retained etcd/PKI needs verification (conditional risk)
 
@@ -97,6 +97,10 @@ tolerates an existing member with the same peer URL:
   disk is beneficial: it avoids rebuilding the member from scratch / a full snapshot
   transfer, keeps the same member ID and peer URL, and lets etcd catch up via normal
   raft replication. This has not been integration-tested here.
+- The same join path is now used for an HA replacement primary when the endpoint is
+  reachable. Both primary and secondary joins omit `certificateKey` when local PKI is
+  present, so they use the retained PKI directly instead of downloading from the
+  2h `kubeadm-certs` Secret.
 - kubeadm does not strictly verify catch-up for a retained existing member: a brand
   new member is added as a learner, kubeadm waits for it to start and for etcd to
   accept promotion (etcd requires the learner to be synced enough), then
@@ -123,28 +127,31 @@ the cleanup (`etcdctl member remove`, wiping etcd data) currently requires manua
 node/etcd access; it needs an unattended in-guest recovery path for the no-node-SSH
 requirement.
 
-### 4. `kubeadm-certs` expires after 2 hours, with no automated re-upload
+### 4. Expiry/rotation of the `kubeadm-certs` Secret and bootstrap token
 
-`kubeadm init --upload-certs` creates the `kubeadm-certs` Secret with a fixed
-2-hour TTL. The primary's `node-bootstrap.done` marker prevents re-running init,
-so any secondary control-plane node added or replaced later fails unless an
-operator manually runs:
+- After init/join on an HA primary, `node-bootstrap.sh` now runs
+  `kubeadm init phase upload-certs --upload-certs --certificate-key <key>
+  --skip-certificate-key-print`, refreshing the 2-hour Secret and applying the
+  current `certificate_key`.
+- Replacement control-plane nodes with retained PKI join without `certificateKey`, so
+  they no longer depend on the 2h Secret (primary and secondary).
+- Fresh-disk control-plane joins (initial secondary, a new CP node, or lost data disk)
+  still require `certificateKey` plus a valid `kubeadm-certs` Secret. Adding a new CP
+  more than 2 hours after the primary's last init/join still needs a refresh (replace
+  the primary or run the upload-certs phase on it); there is no automatic timer.
+- A bootstrap token with a finite TTL can expire before a later join/replacement;
+  minting/updating it remains manual (`bootstrap-token-*` Secret or
+  `kubeadm token create`, update `.env`/Terraform SMBIOS and apply). An HA primary
+  join does not re-create the token from the new `bootstrap_token_ttl`, so changing
+  the TTL in HA still requires minting a token or re-initializing (single-CP). The
+  sample `ttl = 0` avoids this.
+- Changing `certificate_key` takes effect on the primary's next init/join (for
+  example, a primary replacement); applying the variable alone does nothing until
+  then.
 
-```bash
-kubeadm init phase upload-certs --upload-certs \
-  --certificate-key <certificate-key> --skip-certificate-key-print
-```
-
-Related: the static `certificate_key` is reused for every upload unless the
-primary is replaced or the key is changed manually. Bootstrap-token rotation
-(updating `.env`/Terraform variables and creating a new token) is similarly a
-manual step.
-
-**Fix:** add a Makefile/script helper for re-uploading certs before secondary
-replacement, and consider a scheduled refresh or explicit pre-upgrade step; test
-the "Secret expired" failure path. For the declarative/no-node-SSH requirement,
-trigger the re-upload from inside the guest (primary-side service/systemd
-timer/an agent) or use a join service rather than manual SSH commands.
+**Fix:** for new/fresh-disk control-plane joins, refresh certs from inside the guest
+(primary-side timer/agent) or use a join service; add an in-guest helper for token
+rotation. Test the expired-Secret and expired-token paths.
 
 ### 5. Bootstrap token and certificate key exposure
 

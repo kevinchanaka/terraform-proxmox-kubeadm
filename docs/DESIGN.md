@@ -51,6 +51,14 @@ logs or git — while accepting that the Proxmox host is inside the trust bounda
   `/root/kubeadm-config-parsed.yaml`, prepares the persistent disk on control-plane
   nodes, runs `kubeadm init` / `join --config`, waits for `/readyz`, then installs and
   starts `qemu-guest-agent` (Terraform's readiness signal).
+- Primary-control action is decided at boot: single mode or HA with no endpoint and no
+  retained state runs `kubeadm init`; HA with a reachable endpoint joins the existing
+  cluster; HA with retained state but an unreachable endpoint waits (never re-inits over
+  existing cluster data).
+- Control-plane nodes with retained PKI join without `certificateKey` (kubeadm skips
+  cert download and uses the local PKI); fresh-disk control-plane joins use
+  `controlPlane.certificateKey`. After init/join in HA, the primary runs
+  `kubeadm init phase upload-certs` to refresh the `kubeadm-certs` Secret.
 - Idempotency: `/root/node-kubeadm.done` (init/join done) and
   `/root/node-bootstrap.done` (fully done), plus rootfs-state guards.
 - The bootstrap token TTL is configurable via `bootstrap_token_ttl` (default `2h`; the
@@ -68,9 +76,10 @@ Issues:
   unverified TLS connection.
 - Token and certificate key are stored in `/root/kubeadm-*-config*.yaml` (mode
   `0600`, under `/root`); the token is no longer on the command line.
-- HA joins use a static `certificate_key` delivered via SMBIOS; the `kubeadm-certs`
-  Secret expires after 2 hours, so replacement secondary control-plane joins require
-  re-uploading certs on the primary.
+- HA joins use a static `certificate_key` delivered via SMBIOS. Retained-PKI
+  replacement nodes join using local certs (no Secret dependency); fresh-disk nodes
+  require a valid `kubeadm-certs` Secret, which expires after 2 hours and is refreshed
+  by the primary after init/join.
 - Token cannot be refreshed without either a long TTL or re-running kubeadm.
 
 ---
@@ -386,12 +395,14 @@ Changes to make:
 
 ### 5.3 What the static token does not solve
 
-**HA control-plane joins.** A replacement secondary still needs a fresh
-`--certificate-key`, which only an existing control plane can mint
-(`kubeadm init phase upload-certs --upload-certs`, 2h TTL). That is inherently stateful;
-the static token does not help. If HA is on the roadmap, that is the trigger to move to
-a join service (or at least a documented manual mint step) for control-plane joins,
-independent of the worker-token story.
+**HA control-plane joins.** A replacement control plane with retained PKI can join
+using its local certificates, but a control-plane node with a fresh disk (a new CP
+node, initial secondary, or lost data) still needs a valid `kubeadm-certs` Secret
+(`kubeadm init phase upload-certs --upload-certs`, 2h TTL). The primary refreshes the
+Secret after init/join, but adding a new CP more than 2 hours after the primary's last
+init/join still needs a refresh step (or a join service). Token rotation and fresh-disk
+joins also require a valid bootstrap token; the static token alone does not manage its
+lifecycle.
 
 ### 5.4 Decision guide
 
@@ -416,9 +427,10 @@ independent of the worker-token story.
 
 **Decision (2026-12-19):** replace the separate file-based discovery kubeconfig with
 runtime-generated kubeadm configuration documents. `node-bootstrap.sh` generates an
-`InitConfiguration` (primary) or `JoinConfiguration` (joins) from SMBIOS, merges it
-with the immutable base config into a single parsed file, and passes that file to
-`kubeadm init` / `kubeadm join` via `--config`.
+`InitConfiguration` (primary, new cluster) or `JoinConfiguration` (joins, including an
+HA primary replacement) from SMBIOS, merges it with the immutable base config into a
+single parsed file, and passes that file to `kubeadm init` / `kubeadm join` via
+`--config`.
 
 ### Files
 
@@ -430,18 +442,32 @@ with the immutable base config into a single parsed file, and passes that file t
 
 Generated node config by role:
 
-- **primary-control** — `InitConfiguration` with `bootstrapTokens: [{token, ttl}]`,
-  plus `certificateKey` in HA mode.
+- **primary-control (init path)** — `InitConfiguration` with
+  `bootstrapTokens: [{token, ttl}]`, plus `certificateKey` in HA mode.
+- **primary-control (HA join path)** — `JoinConfiguration` with
+  `discovery.bootstrapToken` and `controlPlane` (`{}` when retained PKI exists, or
+  `certificateKey` when the disk is fresh).
 - **control** — `JoinConfiguration` with
   `discovery.bootstrapToken: {token, apiServerEndpoint, unsafeSkipCAVerification: true}`
-  and `controlPlane.certificateKey`.
+  and `controlPlane` (`{}` with retained PKI, else `certificateKey`).
 - **worker** — the same `JoinConfiguration` without `controlPlane`.
+
+Primary bootstrap decision:
+
+| Mode | Endpoint | Retained state | Action |
+|---|---|---|---|
+| single | any | any | `kubeadm init` |
+| high-availability | reachable | any | `kubeadm join` |
+| high-availability | unreachable | yes (`ca.crt` or etcd member dir) | wait for endpoint, then `kubeadm join` |
+| high-availability | unreachable | no | `kubeadm init` |
 
 `kubeadm init` still receives `--upload-certs` (HA) and the `--skip-token-print` /
 `--skip-certificate-key-print` flags; the token and certificate key are no longer in
-argv. `kubeadm join` is invoked as `kubeadm join --config <parsed>` (with
-`--ignore-preflight-errors=all` for secondary control planes, preserving previous
-behavior).
+argv. After init/join on an HA primary, `kubeadm init phase upload-certs --upload-certs
+--certificate-key <key> --skip-certificate-key-print` refreshes the `kubeadm-certs`
+Secret so secondary replacements/new joins have a fresh 2h window. `kubeadm join` is
+invoked as `kubeadm join --config <parsed>` (with `--ignore-preflight-errors=all` for
+control-plane joins).
 
 ### Rationale
 
@@ -452,6 +478,9 @@ behavior).
   `cluster-info`, or `secret`-bearing logic split across two formats.
 - Moving `certificateKey` into `InitConfiguration`/`JoinConfiguration` removes it
   from the process command line while keeping it in a root-only (`0600`) file.
+- Using join for an HA replacement primary (when the existing cluster is reachable)
+  avoids re-running `kubeadm init` over existing etcd/PKI; retained PKI also avoids
+  a dependency on the expiring `kubeadm-certs` Secret for replacement nodes.
 - `InitConfiguration`/`JoinConfiguration` also gives a natural place for future fields
   such as `localAPIEndpoint.advertiseAddress` and config-level preflight settings.
 
@@ -471,6 +500,15 @@ behavior).
   `InitConfiguration`/`JoinConfiguration` would trigger kubeadm's duplicate-kind error.
 - `kubeadm init` still needs the `--upload-certs` CLI flag to trigger the upload phase
   even though the key is in `InitConfiguration`.
+- An HA primary join requires a valid bootstrap token in the cluster; if the token TTL
+  has expired, the replacement primary cannot join and has no local `admin.conf` to
+  mint a new token (with `ttl: 0` this does not arise). A fresh-disk control-plane join
+  also requires a non-expired `kubeadm-certs` Secret.
+- With retained state and an unreachable endpoint, the primary waits/retries rather
+  than re-initializing; in a 2-node etcd cluster this will not recover until quorum
+  exists (3+ CP nodes recommended for HA).
+- Single-CP replacement still uses `kubeadm init` on retained etcd/PKI (unsupported
+  upstream, accepted homelab tradeoff).
 - This gives up the future HTTPS-URL/`tokenFile` discovery options described in B3
   unless file-based discovery is reintroduced (e.g. as part of a join service).
 
@@ -478,9 +516,10 @@ behavior).
 
 ## 7. Open issues
 
-- **HA joins**: the static certificate key enables initial control-plane joins, but
-  the `kubeadm-certs` Secret expires after 2 hours; a replacement control-plane node
-  cannot join weeks later without re-uploading certs on the primary.
+- **HA joins**: replacement nodes with retained PKI join locally without the 2h
+  Secret, and the primary refreshes the Secret after init/join; however a fresh-disk
+  CP node added more than 2 hours later still needs an explicit cert refresh (or a
+  join service). Token expiry can also block join-based replacement.
 - **Readiness**: the provider waits for qemu-guest-agent; moving the agent install
   earlier (needed for agent-based delivery) decouples "VM ready" from "bootstrap done".
 - **Terraform state**: tokens passed as variables or created by the `kubernetes`

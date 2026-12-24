@@ -170,9 +170,41 @@ case "$CLUSTER_MODE" in
     ;;
 esac
 
+# Control-plane nodes need the persistent disk mounted before deciding whether
+# this primary should initialize a new cluster or join an existing one.
+if [[ "$ROLE" == "primary-control" || "$ROLE" == "control" ]]; then
+  setup_persistent_disk
+fi
+
+# Decide how the primary-control node bootstraps:
+#   - single mode: always kubeadm init (reuses retained etcd/PKI on replacements)
+#   - HA + reachable control plane: join the existing cluster
+#   - HA + retained state but unreachable endpoint: wait, never re-init over
+#     existing cluster state
+#   - HA + no retained state and unreachable endpoint: initialize a new cluster
+PRIMARY_ACTION="init"
+if [[ "$ROLE" == "primary-control" && "$CLUSTER_MODE" == "high-availability" ]]; then
+  PRIMARY_HAS_LOCAL_STATE="false"
+  if [[ -f /etc/kubernetes/pki/ca.crt || -d /var/lib/etcd/member ]]; then
+    PRIMARY_HAS_LOCAL_STATE="true"
+  fi
+  if curl -fsSk --connect-timeout 5 --max-time 15 \
+    "https://${CONTROL_PLANE_ENDPOINT}:6443/readyz" >/dev/null 2>&1; then
+    log "Existing control plane reachable — primary will join the existing cluster"
+    PRIMARY_ACTION="join"
+  elif [[ "$PRIMARY_HAS_LOCAL_STATE" == "true" ]]; then
+    log "Retained control-plane data found; waiting for control plane before joining"
+    wait_control_plane public
+    PRIMARY_ACTION="join"
+  else
+    log "Control plane endpoint unreachable and no retained data — primary will initialize a new cluster"
+    PRIMARY_ACTION="init"
+  fi
+fi
+
 # Generate the role-specific kubeadm config (InitConfiguration or
 # JoinConfiguration) dynamically. Overwritten on every rerun.
-if [[ "$ROLE" == "primary-control" ]]; then
+if [[ "$ROLE" == "primary-control" && "$PRIMARY_ACTION" == "init" ]]; then
   yq -n '
     {"apiVersion": "kubeadm.k8s.io/v1beta4",
      "kind": "InitConfiguration",
@@ -194,8 +226,14 @@ else
        }
      }}
   ' > "$KUBEADM_NODE_CONFIG"
-  if [[ "$ROLE" == "control" ]]; then
-    yq -i '.controlPlane.certificateKey = strenv(CERTIFICATE_KEY)' "$KUBEADM_NODE_CONFIG"
+  if [[ "$ROLE" == "control" || "$ROLE" == "primary-control" ]]; then
+    # A replacement node with retained PKI can join without downloading certs
+    # (no certificate key, so no dependency on the 2h kubeadm-certs Secret).
+    if [[ -f /etc/kubernetes/pki/ca.crt ]]; then
+      yq -i '.controlPlane = {}' "$KUBEADM_NODE_CONFIG"
+    else
+      yq -i '.controlPlane.certificateKey = strenv(CERTIFICATE_KEY)' "$KUBEADM_NODE_CONFIG"
+    fi
   fi
 fi
 chmod 0600 "$KUBEADM_NODE_CONFIG"
@@ -215,31 +253,39 @@ chmod 0600 "$KUBEADM_PARSED_CONFIG"
 
 case "$ROLE" in
   primary-control)
-    setup_persistent_disk
-
     # KUBEADM_MARKER is written after this block, so a later failure (e.g. the
     # agent install) retries without re-running kubeadm.
     if [[ -f "$KUBEADM_MARKER" ]]; then
       log "kubeadm already completed (marker present) — skipping init/join"
-    # kubeadm-config proves the API is reachable; CoreDNS and kube-proxy are
-    # the last things init applies.
-    elif kubectl_admin -n kube-system get cm kubeadm-config >/dev/null 2>&1 &&
-      kubectl_admin -n kube-system get deploy coredns >/dev/null 2>&1 &&
-      kubectl_admin -n kube-system get ds kube-proxy >/dev/null 2>&1; then
-      log "Cluster already initialized — skipping kubeadm init"
     else
-      log "Primary control-plane node — running kubeadm init"
-      if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
-        kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print \
-          --upload-certs --skip-certificate-key-print
+      # kubeadm-config proves the API is reachable; CoreDNS and kube-proxy are
+      # the last things init applies.
+      if kubectl_admin -n kube-system get cm kubeadm-config >/dev/null 2>&1 &&
+        kubectl_admin -n kube-system get deploy coredns >/dev/null 2>&1 &&
+        kubectl_admin -n kube-system get ds kube-proxy >/dev/null 2>&1; then
+        log "Cluster already initialized — skipping kubeadm init/join"
+      elif [[ "$PRIMARY_ACTION" == "join" ]]; then
+        log "Primary control-plane node — joining existing cluster (bootstrap token discovery)"
+        kubeadm join --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all
       else
-        kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print --skip-certificate-key-print
+        log "Primary control-plane node — running kubeadm init"
+        if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
+          kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print \
+            --upload-certs --skip-certificate-key-print
+        else
+          kubeadm init --config "$KUBEADM_PARSED_CONFIG" --ignore-preflight-errors=all --skip-token-print --skip-certificate-key-print
+        fi
+      fi
+
+      # Refresh the certificate Secret after init/join so secondary control-plane
+      # replacements have a fresh 2h window (and key rotations take effect).
+      if [[ "$CLUSTER_MODE" == "high-availability" ]]; then
+        log "Refreshing kubeadm-certs Secret"
+        kubeadm init phase upload-certs --upload-certs --certificate-key "$CERTIFICATE_KEY" --skip-certificate-key-print
       fi
     fi
     ;;
   control)
-    setup_persistent_disk
-
     if [[ -f "$KUBEADM_MARKER" ]]; then
       log "kubeadm already completed (marker present) — skipping init/join"
     # kubelet.conf is written by kubeadm join at the end of a successful join.
