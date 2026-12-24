@@ -10,7 +10,6 @@ fi
 
 K8S_MINOR="${K8S_VERSION%.*}"
 ARCH="amd64"
-YQ_VERSION="v4.55.1"
 
 log "Starting node setup"
 
@@ -66,11 +65,6 @@ log "Installing CNI plugins (v${CNI_VERSION})"
 curl -fsSL "https://github.com/containernetworking/plugins/releases/download/v${CNI_VERSION}/cni-plugins-linux-${ARCH}-v${CNI_VERSION}.tgz" \
   | tar -C /opt/cni/bin -xz
 
-log "Installing yq (${YQ_VERSION})"
-curl -fsSL -o /usr/local/bin/yq \
-  "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${ARCH}"
-chmod 0755 /usr/local/bin/yq
-
 log "Installing containerd"
 apt install -y containerd
 
@@ -112,7 +106,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/root/node-bootstrap.sh
+ExecStart=/root/node-bootstrap/node-bootstrap.sh
 Restart=on-failure
 RestartSec=30
 

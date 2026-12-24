@@ -46,9 +46,9 @@ logs or git — while accepting that the Proxmox host is inside the trust bounda
 - Terraform sets SMBIOS per VM:
   - `product_name` — `primary-control` | `control` | `worker`
   - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token> <token-ttl> <certificate-key>`
-- `node-bootstrap.sh` generates `/root/kubeadm-node-config.yaml` (`InitConfiguration`
-  or `JoinConfiguration`), merges it with the baked `/root/kubeadm-config.yaml` into
-  `/root/kubeadm-config-parsed.yaml`, prepares the persistent disk on control-plane
+- `node-bootstrap.sh` generates `/root/node-bootstrap/kubeadm-node-config.yaml` (`InitConfiguration`
+  or `JoinConfiguration`), merges it with the baked `/root/node-bootstrap/kubeadm-config.yaml` into
+  `/root/node-bootstrap/kubeadm-config-parsed.yaml`, prepares the persistent disk on control-plane
   nodes, runs `kubeadm init` / `join --config`, waits for `/readyz`, then installs and
   starts `qemu-guest-agent` (Terraform's readiness signal).
 - Primary-control action is decided at boot: single mode or HA with no endpoint and no
@@ -59,8 +59,8 @@ logs or git — while accepting that the Proxmox host is inside the trust bounda
   cert download and uses the local PKI); fresh-disk control-plane joins use
   `controlPlane.certificateKey`. After init/join in HA, the primary runs
   `kubeadm init phase upload-certs` to refresh the `kubeadm-certs` Secret.
-- Idempotency: `/root/node-kubeadm.done` (init/join done) and
-  `/root/node-bootstrap.done` (fully done), plus rootfs-state guards.
+- Idempotency: `/root/node-bootstrap/node-kubeadm.done` (init/join done) and
+  `/root/node-bootstrap/node-bootstrap.done` (fully done), plus rootfs-state guards.
 - The bootstrap token TTL is configurable via `bootstrap_token_ttl` (default `2h`; the
   sample `config/terraform.tfvars` currently sets `"0"`).
 - Joins use `discovery.bootstrapToken` in `JoinConfiguration` with
@@ -74,7 +74,7 @@ Issues:
 - No CA pinning on join: `discovery.bootstrapToken` uses
   `unsafeSkipCAVerification: true`, so kubeadm fetches `cluster-info` over an
   unverified TLS connection.
-- Token and certificate key are stored in `/root/kubeadm-*-config*.yaml` (mode
+- Token and certificate key are stored in `/root/node-bootstrap/kubeadm-*-config*.yaml` (mode
   `0600`, under `/root`); the token is no longer on the command line.
 - HA joins use a static `certificate_key` delivered via SMBIOS. Retained-PKI
   replacement nodes join using local certs (no Secret dependency); fresh-disk nodes
@@ -306,8 +306,9 @@ Go agent:
 - Cons: build pipeline (cross-compile, upload in Packer), harder console debugging, more
   code; does not by itself solve trust/secret distribution.
 
-Middle ground: keep bash, split into functions with a `main` guard for bats tests, use
-`envsubst`/`yq` instead of `sed`, use `JoinConfiguration` files, add ShellCheck.
+Middle ground: keep bash, split into functions with a `main` guard for bats tests,
+generate role-specific `InitConfiguration`/`JoinConfiguration` from validated values
+instead of parsing YAML, add ShellCheck.
 
 ### G. Managed / external systems
 
@@ -436,9 +437,9 @@ single parsed file, and passes that file to `kubeadm init` / `kubeadm join` via
 
 | File | Owner | Contents |
 |---|---|---|
-| `/root/kubeadm-config.yaml` | Packer (`config/kubeadm-config.yaml`) | Immutable base: `ClusterConfiguration`, `KubeletConfiguration`, `KubeProxyConfiguration`. `kubernetesVersion` rendered at image build. |
-| `/root/kubeadm-node-config.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Only `InitConfiguration` or `JoinConfiguration`. |
-| `/root/kubeadm-config-parsed.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Fresh copy of the base with `controlPlaneEndpoint` set, plus the generated node config document appended. Passed to kubeadm. |
+| `/root/node-bootstrap/kubeadm-config.yaml` | Packer (`config/kubeadm-config.yaml`) | Immutable base: `ClusterConfiguration`, `KubeletConfiguration`, `KubeProxyConfiguration`. `kubernetesVersion` rendered at image build. |
+| `/root/node-bootstrap/kubeadm-node-config.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Only `InitConfiguration` or `JoinConfiguration`. |
+| `/root/node-bootstrap/kubeadm-config-parsed.yaml` | `node-bootstrap.sh` (every run, mode `0600`) | Fresh copy of the base with `controlPlaneEndpoint` set, plus the generated node config document appended. Passed to kubeadm. |
 
 Generated node config by role:
 

@@ -158,8 +158,8 @@ rotation. Test the expired-Secret and expired-token paths.
 - Both `bootstrap_token` and `certificate_key` are delivered via SMBIOS
   `product_family` (world-readable inside the guest, visible in Proxmox VM
   config, stored in Terraform state).
-- The token and certificate key are passed through `/root/kubeadm-node-config.yaml`
-  / `/root/kubeadm-config-parsed.yaml` (runtime-generated, mode `0600`, under
+- The token and certificate key are passed through `/root/node-bootstrap/kubeadm-node-config.yaml`
+  / `/root/node-bootstrap/kubeadm-config-parsed.yaml` (runtime-generated, mode `0600`, under
   `/root`), not as kubeadm command-line arguments. `--skip-token-print` /
   `--skip-certificate-key-print` prevent journal output — but none of this hides
   the values from SMBIOS/Proxmox/state.
@@ -311,9 +311,9 @@ the end of bootstrap would make retries faster and work offline.
 
 ### 19. Build scripts download binaries without checksum verification
 
-`build.sh` downloads `yq` (GitHub release binary) and CNI plugins over TLS
-without verifying checksums/signatures. Consider pinning and checking published
-checksums.
+`build.sh` downloads CNI plugins over TLS without verifying
+checksums/signatures (the `yq` download was removed). Consider pinning and checking
+published checksums.
 
 ### 20. No automated tests / lint in the repo
 

@@ -194,9 +194,9 @@ At startup it:
    - `product_name` — `primary-control`, `control`, or `worker`
    - `product_family` — `<control-plane-endpoint> <single|high-availability> <bootstrap-token> <token-ttl> <certificate-key>` (ttl defaults to `2h`; certificate key is required for HA)
 
-   `node-bootstrap` generates a role-specific `/root/kubeadm-node-config.yaml`
+   `node-bootstrap` generates a role-specific `/root/node-bootstrap/kubeadm-node-config.yaml`
    (`InitConfiguration` for a new primary, `JoinConfiguration` for joins) and merges it
-   with the baked `/root/kubeadm-config.yaml` into `/root/kubeadm-config-parsed.yaml`
+   with the baked `/root/node-bootstrap/kubeadm-config.yaml` into `/root/node-bootstrap/kubeadm-config-parsed.yaml`
    (also applying `controlPlaneEndpoint`). Both generated files are overwritten on each
    rerun and mode `0600`. A primary-control node in HA mode joins the existing cluster
    when `control_plane_endpoint` is reachable (or waits if it has retained data but the
@@ -218,9 +218,9 @@ At startup it:
    VM-readiness signal, so a VM is only considered ready once bootstrap has finished.
 
 **Idempotency.** Two markers on the root filesystem make reruns safe:
-- `/root/node-kubeadm.done` — written immediately after a successful init/join, so a
+- `/root/node-bootstrap/node-kubeadm.done` — written immediately after a successful init/join, so a
   later failure (for example the agent install) retries without running kubeadm again.
-- `/root/node-bootstrap.done` — written after the agent is up; later boots exit early.
+- `/root/node-bootstrap/node-bootstrap.done` — written after the agent is up; later boots exit early.
 
 The script also skips work based on root filesystem state (an existing `kubelet.conf`
 or an already-initialized cluster) and never force-formats a disk that has a signature.
@@ -330,7 +330,7 @@ SMBIOS. The token TTL is configurable via
 bootstrap-token discovery embedded in `JoinConfiguration`
 (`discovery.bootstrapToken` with `unsafeSkipCAVerification: true`), so kubeadm fetches
 `cluster-info` over an unverified TLS connection with no CA pinning. The generated
-`/root/kubeadm-node-config.yaml` and `/root/kubeadm-config-parsed.yaml` contain the
+`/root/node-bootstrap/kubeadm-node-config.yaml` and `/root/node-bootstrap/kubeadm-config-parsed.yaml` contain the
 token/certificate key and are mode `0600` under `/root`. SMBIOS is readable by any
 local user inside the guest and visible in the Proxmox VM config, so this is a
 homelab convenience rather than a production credential model. Improvements to

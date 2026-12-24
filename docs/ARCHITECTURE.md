@@ -12,9 +12,9 @@ flowchart TD
   subgraph BUILD["1. Packer image build"]
     B1["Base cloud image template<br/>create-vm-template.sh (e.g. VMID 900)"]
     B2["packer build<br/>template/template.pkr.hcl"]
-    B3["build.sh<br/>install containerd, kubeadm/kubelet/kubectl,<br/>CNI plugins, yq, CSI prerequisites"]
+    B3["build.sh<br/>install containerd, kubeadm/kubelet/kubectl,<br/>CNI plugins, CSI prerequisites"]
     B4["config/kubeadm-config.yaml<br/>ClusterConfiguration + Kubelet + KubeProxy"]
-    B5["Golden template (e.g. VMID 910)<br/>node-bootstrap.service enabled, not started<br/>base /root/kubeadm-config.yaml"]
+    B5["Golden template (e.g. VMID 910)<br/>node-bootstrap.service enabled, not started<br/>base /root/node-bootstrap/kubeadm-config.yaml"]
     B1 --> B2
     B2 --> B3
     B3 --> B5
@@ -101,7 +101,7 @@ Run as a root oneshot on every boot. A failed run is retried every 30 seconds.
 
 ```mermaid
 flowchart TD
-  S0(["systemd starts node-bootstrap.service"]) --> S1{"root and<br/>/root/node-bootstrap.done absent?"}
+  S0(["systemd starts node-bootstrap.service"]) --> S1{"root and<br/>/root/node-bootstrap/node-bootstrap.done absent?"}
   S1 -- "no (done)" --> SEXIT(["exit 0"])
   S1 -- "yes" --> S2["read SMBIOS:<br/>product_name = role<br/>product_family = endpoint mode token ttl cert-key"]
   S2 --> S3{"valid role, token, ttl,<br/>cert-key format, mode?"}
@@ -116,12 +116,12 @@ flowchart TD
   S8 -- "no" --> S10{"retained ca.crt or<br/>/var/lib/etcd/member?"}
   S10 -- "yes" --> S11["wait_control_plane public<br/>primary-action=join"]
   S10 -- "no" --> S12["primary-action=init<br/>new HA cluster"]
-  S7 --> S13["generate /root/kubeadm-node-config.yaml"]
+  S7 --> S13["generate /root/node-bootstrap/kubeadm-node-config.yaml"]
   S9 --> S13
   S11 --> S13
   S12 --> S13
   S13 --> S14["primary init: InitConfiguration<br/>else: JoinConfiguration + discovery.bootstrapToken<br/>controlPlane.certificateKey only when no local ca.crt"]
-  S14 --> S15["copy /root/kubeadm-config.yaml -> /root/kubeadm-config-parsed.yaml<br/>set ClusterConfiguration.controlPlaneEndpoint<br/>append node config; chmod 0600"]
+  S14 --> S15["copy /root/node-bootstrap/kubeadm-config.yaml -> /root/node-bootstrap/kubeadm-config-parsed.yaml<br/>set ClusterConfiguration.controlPlaneEndpoint<br/>append node config; chmod 0600"]
   S15 --> S16{"ROLE"}
   S16 -- "primary-control" --> P1{"kubeadm marker or<br/>cluster_initialized?"}
   P1 -- "yes" --> M1
@@ -139,20 +139,38 @@ flowchart TD
   W1 -- "yes" --> M1
   W1 -- "no" --> W2["wait_control_plane public<br/>kubeadm join --config parsed"]
   W2 --> M1
-  M1["touch /root/node-kubeadm.done"] --> M2{"role != worker?"}
+  M1["touch /root/node-bootstrap/node-kubeadm.done"] --> M2{"role != worker?"}
   M2 -- "yes" --> M3["wait_control_plane local<br/>kubectl admin.conf get --raw=/readyz"]
   M2 -- "no" --> M4
   M3 --> M4["apt install / enable / start qemu-guest-agent"]
-  M4 --> M5["touch /root/node-bootstrap.done"]
+  M4 --> M5["touch /root/node-bootstrap/node-bootstrap.done"]
 ```
+
+### `node-bootstrap.sh` phase functions
+
+`main()` runs the phases in this fixed order. The script has a `main` guard
+(`if [[ "${BASH_SOURCE[0]}" == "${0}" ]]`), so functions can be sourced for tests.
+
+| Phase function | Responsibility |
+|---|---|
+| `main()` | Root check, skip if `node-bootstrap.done`, orchestrate phases, write `node-kubeadm.done` |
+| `parse_smbios()` | Read `product_name`/`product_family`; validate role, token, TTL, certificate-key format, mode, endpoint; compute `KUBEADM_ENDPOINT` |
+| `setup_persistent_disk()` | Control-plane only: safely format `/dev/sdb` if unsigned, mount `/var/lib/k8s-state`, bind-mount PKI and etcd, update fstab with `x-systemd.requires-mounts-for` |
+| `decide_primary_action()` | Primary + HA only: join if endpoint reachable; wait-then-join if retained state exists; init only when no state and endpoint is unreachable (always init in single mode) |
+| `render_kubeadm_configs()` | Generate `/root/node-bootstrap/kubeadm-node-config.yaml` (InitConfiguration or JoinConfiguration, including `controlPlane` and certificate-key rules) and merge with the baked base into `/root/node-bootstrap/kubeadm-config-parsed.yaml` |
+| `run_kubeadm()` | Role `case` for primary (init/join + HA upload-certs refresh), secondary control-plane join, and worker join, guarded by markers/`kubelet.conf`/`cluster_initialized` |
+| `finalize_node()` | Wait for local control-plane `/readyz` (non-workers), install/enable/start `qemu-guest-agent`, write `node-bootstrap.done` |
+
+Shared helpers: `wait_control_plane()` (public or local `/readyz` polling),
+`kubectl_admin()`, `ensure_fstab_entry()`, `ensure_mount()`, `log()`, `err_exit()`.
 
 ## 4. kubeadm config files
 
 ```mermaid
 flowchart LR
-  BASE["/root/kubeadm-config.yaml (baked, immutable)<br/>ClusterConfiguration + KubeletConfiguration + KubeProxyConfiguration"]
-  NODE["/root/kubeadm-node-config.yaml (generated, 0600)<br/>InitConfiguration OR JoinConfiguration"]
-  PARSED["/root/kubeadm-config-parsed.yaml (generated, 0600)<br/>base with controlPlaneEndpoint + appended node config"]
+  BASE["/root/node-bootstrap/kubeadm-config.yaml (baked, immutable)<br/>ClusterConfiguration + KubeletConfiguration + KubeProxyConfiguration"]
+  NODE["/root/node-bootstrap/kubeadm-node-config.yaml (generated, 0600)<br/>InitConfiguration OR JoinConfiguration"]
+  PARSED["/root/node-bootstrap/kubeadm-config-parsed.yaml (generated, 0600)<br/>base with controlPlaneEndpoint + appended node config"]
   INIT["kubeadm init --config parsed"]
   JOIN["kubeadm join --config parsed"]
   BASE --> PARSED
@@ -182,11 +200,11 @@ flowchart TD
 | Path / object | Where | Purpose |
 |---|---|---|
 | `product_name` / `product_family` (SMBIOS) | Proxmox VM config | Role + cluster bootstrap inputs read by the guest |
-| `/root/kubeadm-config.yaml` | Root FS (baked) | Immutable base kubeadm configuration |
-| `/root/kubeadm-node-config.yaml` | Root FS (generated, `0600`) | Runtime `InitConfiguration` or `JoinConfiguration` |
-| `/root/kubeadm-config-parsed.yaml` | Root FS (generated, `0600`) | Merged config passed to kubeadm |
-| `/root/node-kubeadm.done` | Root FS | init/join completed; retries skip kubeadm |
-| `/root/node-bootstrap.done` | Root FS | Everything done; future boots exit immediately |
+| `/root/node-bootstrap/kubeadm-config.yaml` | Root FS (baked) | Immutable base kubeadm configuration |
+| `/root/node-bootstrap/kubeadm-node-config.yaml` | Root FS (generated, `0600`) | Runtime `InitConfiguration` or `JoinConfiguration` |
+| `/root/node-bootstrap/kubeadm-config-parsed.yaml` | Root FS (generated, `0600`) | Merged config passed to kubeadm |
+| `/root/node-bootstrap/node-kubeadm.done` | Root FS | init/join completed; retries skip kubeadm |
+| `/root/node-bootstrap/node-bootstrap.done` | Root FS | Everything done; future boots exit immediately |
 | `/var/lib/k8s-state` | Data-disk mount | Persistent state root (`pki/` and `etcd/`) |
 | `/etc/kubernetes/pki`, `/var/lib/etcd` | Bind mounts | kubeadm expected paths backed by the data disk |
 | `kubeadm-certs` Secret | `kube-system` | Encrypted control-plane PKI for fresh-disk CP joins (2h TTL) |
@@ -220,9 +238,10 @@ To keep it manageable:
 - **Consider a `--dry-run`/debug mode** for `node-bootstrap.sh` that prints the
   resolved role, cluster mode, primary action, and generated YAML without touching
   disks or running kubeadm. That makes local/VM testing easier without a full provision.
-- **Consider splitting the lifecycle into named phases** (`parse`, `prepare-disk`,
-  `render-config`, `run-kubeadm`, `finalize-agent`) if the script keeps growing, even
-  if some functions are called once; readability is usually worth more than avoiding
-  single-use helpers in orchestration scripts.
-- **Add lightweight local checks**: ShellCheck plus a small test that feeds sample
-  SMBIOS env values into the yq snippets and asserts `kubeadm-init`/`join` YAML shapes.
+- **The lifecycle is now split into named phases** (`parse_smbios` →
+  `setup_persistent_disk` → `decide_primary_action` → `render_kubeadm_configs` →
+  `run_kubeadm` → `finalize_node`) with a source-safe `main` guard. Keep changes in
+  the matching phase rather than adding branching to `main()`.
+- **Add lightweight local checks**: ShellCheck plus a small test that sources the
+  script and feeds sample SMBIOS values into `parse_smbios`/`render_kubeadm_configs`
+  to assert the generated `InitConfiguration`/`JoinConfiguration` YAML shapes.

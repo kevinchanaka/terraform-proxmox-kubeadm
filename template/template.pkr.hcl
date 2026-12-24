@@ -116,11 +116,12 @@ build {
       "KUBEADM_CONFIG_B64=${base64encode(templatefile("${path.root}/../config/kubeadm-config.yaml", { K8S_VERSION = var.k8s_version }))}",
     ]
     inline = [
-      "echo \"$KUBEADM_CONFIG_B64\" | base64 -d > /root/kubeadm-config.yaml",
-      "mv /tmp/build.sh /root/",
-      "mv /tmp/node-bootstrap.sh /root/node-bootstrap.sh",
-      "chmod 0755 /root/node-bootstrap.sh",
-      "cd /root && bash build.sh",
+      "install -d -m 0700 /root/node-bootstrap",
+      "echo \"$KUBEADM_CONFIG_B64\" | base64 -d > /root/node-bootstrap/kubeadm-config.yaml",
+      "mv /tmp/build.sh /root/node-bootstrap/build.sh",
+      "mv /tmp/node-bootstrap.sh /root/node-bootstrap/node-bootstrap.sh",
+      "chmod 0755 /root/node-bootstrap/node-bootstrap.sh",
+      "cd /root/node-bootstrap && bash build.sh",
     ]
     execute_command = "sudo -E /bin/bash -c '{{ .Vars }} {{ .Path }}'"
   }
